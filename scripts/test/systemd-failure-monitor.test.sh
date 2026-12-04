@@ -436,6 +436,54 @@ run --unit 'bad unit.service'
 check "unsafe OnFailure unit argument is rejected" '[[ "$RC" -eq 64 && "$OUT" == *"invalid unit"* ]]'
 check "monitor talks only to the system systemctl API" '[[ ! -s "$UNEXPECTED" ]]'
 
+# BROKKR-180: the sweep must never track its own unit. While a sweep runs, its
+# own service is `activating`, so a stale self-entry in the durable failed set
+# would read back as an ambiguous "recovery" and fail the sweep, which then keeps
+# the unit in `failed` forever.
+SELF_SWEEP="brokkr-systemd-failure-sweep.service"
+printf '%s\n' "$SELF_SWEEP" >"$TMP/state/systemd-failures/failed-units"
+: >"$FAILED_UNITS"
+: >"$SYSTEMCTL_CALLS"; : >"$ORDER_LOG"
+export MOCK_UNIT_STATE=activating MOCK_RESET_RC=0
+run --sweep
+check "stale self sweep entry does not make the sweep fail" '[[ "$RC" -eq 0 && "$OUT" != *"ambiguous producer state"* ]]'
+check "stale self sweep entry is dropped from durable state" '! grep -Fqx "$SELF_SWEEP" "$TMP/state/systemd-failures/failed-units"'
+printf '%s\n' "$SELF_SWEEP" >"$FAILED_UNITS"
+run --sweep
+check "failed self sweep unit is not tracked or reported" '[[ "$RC" -eq 0 && "$OUT" != *"new failure: $SELF_SWEEP"* ]] && ! grep -Fqx "$SELF_SWEEP" "$TMP/state/systemd-failures/failed-units"'
+: >"$FAILED_UNITS"
+export MOCK_UNIT_STATE=failed
+
+# A legacy self entry is forgotten silently: no false recovery notification.
+printf '%s\n' "$SELF_SWEEP" >"$TMP/state/systemd-failures/failed-units"
+: >"$FAILED_UNITS"
+export MOCK_UNIT_STATE=activating
+run --sweep
+check "stale self entry never produces a recovery notification" '[[ "$OUT" != *"recovered: $SELF_SWEEP"* ]]'
+
+# The final fresh aggregate snapshot must apply the same self filter.
+SELF_REPORTER="brokkr-systemd-failure@${SELF_SWEEP}.service"
+printf 'alpha.service\n%s\n' "$REPORTER" >"$TMP/state/systemd-failures/failed-units"
+printf '%s\n%s\n' "$REPORTER" "$SELF_SWEEP" >"$FAILED_UNITS"
+: >"$SYSTEMCTL_CALLS"; : >"$ORDER_LOG"
+export MOCK_UNIT_STATE=inactive MOCK_REPORTER_STATE=failed MOCK_RESET_RC=0
+run --sweep
+check "self unit stays out of state when a stale reporter forces the final aggregate" '[[ "$RC" -eq 0 && "$OUT" != *"$SELF_SWEEP"* ]] && ! grep -Fqx "$SELF_SWEEP" "$TMP/state/systemd-failures/failed-units"'
+
+# A failed reporter instance for the sweep unit must not reopen the loop.
+printf '%s\n' "$SELF_REPORTER" >"$FAILED_UNITS"
+: >"$TMP/state/systemd-failures/failed-units"
+export MOCK_UNIT_STATE=activating
+run --sweep
+check "failed reporter for the sweep unit does not fail the sweep" '[[ "$RC" -eq 0 && "$OUT" != *"ambiguous producer state"* ]]'
+
+# `--unit` for the sweep unit is a no-op, not a tracked failure.
+: >"$FAILED_UNITS"; : >"$TMP/state/systemd-failures/failed-units"
+export MOCK_UNIT_STATE=failed
+run --unit "$SELF_SWEEP"
+check "--unit for the sweep unit is ignored" '[[ "$RC" -eq 0 && "$OUT" == *"ignoring the sweep"* ]] && ! grep -Fqx "$SELF_SWEEP" "$TMP/state/systemd-failures/failed-units"'
+: >"$FAILED_UNITS"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" -eq 0 ]]
