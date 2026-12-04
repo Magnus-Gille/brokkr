@@ -10,6 +10,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-}"
 UNIT="${2:-}"
+# The sweep never tracks itself (BROKKR-180). While it runs, its own service is
+# `activating`, so a durable self-entry would later read back as an ambiguous
+# recovery, fail the run, and keep the unit failed indefinitely. A failing sweep
+# stays visible to systemd; only Brokkr's own tracking skips it.
+SELF_UNIT="brokkr-systemd-failure-sweep.service"
+SELF_REPORTER="brokkr-systemd-failure@${SELF_UNIT}.service"
 
 usage() {
   echo "usage: $0 --sweep | --unit <failed.service>" >&2
@@ -25,6 +31,10 @@ case "$MODE" in
     if [[ ! "$UNIT" =~ ^[A-Za-z0-9:_.@\\-]+\.service$ ]]; then
       echo "brokkr systemd failure monitor: invalid unit '$UNIT'" >&2
       exit 64
+    fi
+    if [ "$UNIT" = "$SELF_UNIT" ]; then
+      echo "brokkr systemd failure monitor: ignoring the sweep's own unit '$UNIT'" >&2
+      exit 0
     fi
     ;;
   *) usage ;;
@@ -85,6 +95,9 @@ printf '%s\n' "$listed" | awk '
   $1 ~ /^[A-Za-z0-9:_.@\\-]+\.service$/ { print $1 }
 ' | LC_ALL=C sort -u >"$CURRENT"
 
+grep -Fvx -e "$SELF_UNIT" -e "$SELF_REPORTER" "$CURRENT" >"$TMP_FILTER" || :
+mv "$TMP_FILTER" "$CURRENT"
+
 # An immediate OnFailure invocation carries an authoritative unit name, but a
 # concurrent list-units snapshot can race with that unit's state transition.
 # Reconcile the explicit unit when it is absent from the snapshot: retain it
@@ -115,7 +128,7 @@ if [ "$MODE" = "--unit" ] && ! grep -Fqx "$UNIT" "$CURRENT"; then
   esac
 fi
 [ -f "$PREVIOUS" ] || : >"$PREVIOUS"
-LC_ALL=C sort -u "$PREVIOUS" >"$SORTED_PREVIOUS"
+LC_ALL=C sort -u "$PREVIOUS" | grep -Fvx -e "$SELF_UNIT" -e "$SELF_REPORTER" >"$SORTED_PREVIOUS" || :
 comm -13 "$SORTED_PREVIOUS" "$CURRENT" >"$NEW"
 comm -23 "$SORTED_PREVIOUS" "$CURRENT" >"$RECOVERED"
 
@@ -414,7 +427,7 @@ if [ -s "$STALE_REPORTERS" ]; then
   fi
   printf '%s\n' "$final_listed" | awk '
     $1 ~ /^[A-Za-z0-9:_.@\\-]+\.service$/ { print $1 }
-  ' | LC_ALL=C sort -u >"$FINAL_CURRENT"
+  ' | LC_ALL=C sort -u | grep -Fvx -e "$SELF_UNIT" -e "$SELF_REPORTER" >"$FINAL_CURRENT" || :
   if ! cmp -s "$CURRENT" "$FINAL_CURRENT"; then
     # The aggregate list can omit a unit during a concurrent transition. Directly
     # verify every expected omission before replacing CURRENT so a still-failed
