@@ -140,6 +140,8 @@ def sshd_view(config: dict[str, list[str]]) -> dict:
         return next(iter(values)) if len(values) == 1 else None
 
     root = one("permitrootlogin")
+    kex = [k for k in (one("kexalgorithms") or "").lower().split(",") if k]
+    pq = [k for k in kex if k.startswith(("mlkem", "sntrup"))]
     tcp = one("allowtcpforwarding")
     permitopen = [v for v in config.get("permitopen", []) if v.lower() != "any"]
     others_on = (
@@ -156,6 +158,9 @@ def sshd_view(config: dict[str, list[str]]) -> dict:
         "root_login": root if root in ROOT_LOGIN_VALUES else "unknown",
         "any_forwarding": (others_on or tcp_open) and not disabled,
         "forwarding_restricted_tunnel": tcp == "local" and bool(permitopen) and not others_on,
+        # None = kexalgorithms not reported (older fixtures / sshd), never a finding.
+        "kex_pq_hybrid_offered": bool(pq) if kex else None,
+        "kex_classical_fallback": any(k not in pq for k in kex) if kex else None,
         "max_auth_tries_low": (int(one("maxauthtries") or "6") < 5) if (one("maxauthtries") or "6").isdigit() else False,
         "listen_scoped": bool(config.get("listenaddress")) and all(
             scope_of(v.rpartition(":")[0] or v) != "wildcard" for v in config["listenaddress"]
@@ -251,6 +256,10 @@ def findings(tcp: dict, udp: dict, ssh: dict | None, samba: dict | None) -> list
             out.append("ssh_root_login_not_disabled")
         if any(v["any_forwarding"] for v in views):
             out.append("ssh_forwarding_enabled")
+        if any(v["kex_pq_hybrid_offered"] is False for v in views):
+            out.append("ssh_kex_no_pq_hybrid")
+        if any(v["kex_classical_fallback"] for v in views):
+            out.append("ssh_kex_classical_fallback_enabled")
         if any(v["max_auth_tries_low"] for v in views):
             out.append("ssh_max_auth_tries_may_lock_out_agents")
         if ssh["contexts"]["stranger"]["password_auth"]:

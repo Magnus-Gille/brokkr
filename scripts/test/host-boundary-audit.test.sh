@@ -160,5 +160,24 @@ check "group-readable context file rejected" "$([ $? -eq 1 ] && echo ok)"
 run_audit "$TMP/ss-closed" "$TMP/sshd-closed" "$TMP/sshd-closed" "$TMP/smb-closed" --bogus >"$TMP/o" 2>"$TMP/e"
 check "usage error exits 1 with empty stderr" "$([ $? -eq 1 ] && [ ! -s "$TMP/e" ] && echo ok)"
 
+# KEX policy (BROKKR-179): PQ-only pin is clean; classical fallback and no-PQ lists are findings;
+# a report without kexalgorithms (older sshd) is neither.
+{ cat "$TMP/sshd-closed"; echo "kexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com"; } >"$TMP/sshd-kex-pq"
+{ cat "$TMP/sshd-closed"; echo "kexalgorithms mlkem768x25519-sha256,curve25519-sha256,ecdh-sha2-nistp256"; } >"$TMP/sshd-kex-mixed"
+{ cat "$TMP/sshd-closed"; echo "kexalgorithms curve25519-sha256,ecdh-sha2-nistp384"; } >"$TMP/sshd-kex-classical"
+for pair in "pq:clean" "mixed:ssh_kex_classical_fallback_enabled" "classical:ssh_kex_no_pq_hybrid"; do
+  name="${pair%%:*}"; want="${pair##*:}"
+  out="$(run_audit "$TMP/ss-closed" "$TMP/sshd-kex-$name" "$TMP/sshd-kex-$name" "$TMP/smb-closed" --role nas --context alice@192.0.2.50)"
+  if [ "$want" = clean ]; then
+    check "kex $name: no kex finding" "$(printf '%s' "$out" | jq_py "not any(f.startswith('ssh_kex') for f in d['findings'])" | grep -q True && echo ok)"
+  else
+    check "kex $name: $want" "$(printf '%s' "$out" | jq_py "'$want' in d['findings']" | grep -q True && echo ok)"
+  fi
+done
+out="$(run_audit "$TMP/ss-closed" "$TMP/sshd-kex-classical" "$TMP/sshd-kex-classical" "$TMP/smb-closed" --role nas --context alice@192.0.2.50)"
+check "kex classical also flags fallback" "$(printf '%s' "$out" | jq_py "'ssh_kex_classical_fallback_enabled' in d['findings']" | grep -q True && echo ok)"
+check "kex absent is not a finding" "$(run_audit "$TMP/ss-closed" "$TMP/sshd-closed" "$TMP/sshd-closed" "$TMP/smb-closed" --role nas --context alice@192.0.2.50 | jq_py "not any(f.startswith('ssh_kex') for f in d['findings'])" | grep -q True && echo ok)"
+check "kex content blind" "$(printf '%s' "$out" | grep -Eq 'curve25519|mlkem|nistp' && echo bad || echo ok)"
+
 echo "host-boundary-audit: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

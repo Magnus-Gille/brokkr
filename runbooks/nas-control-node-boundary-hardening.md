@@ -91,6 +91,10 @@ Default proposals, for the owner to accept or reject per row:
   accounts and source ranges. Example: [`../network/sshd-boundary.example.conf`](../network/sshd-boundary.example.conf).
   Prefer source-pattern `AllowUsers` plus a firewall decision over `ListenAddress`: a
   `ListenAddress` that is not configured at boot makes sshd fail to bind.
+  Post-quantum KEX pinning is a separate, later drop-in
+  ([`../network/sshd-kex.example.conf`](../network/sshd-kex.example.conf), BROKKR-179): apply it
+  with the same timer-guarded discipline, one host at a time, after the boundary hardening. The
+  audit reports `ssh_kex_classical_fallback_enabled` / `ssh_kex_no_pq_hybrid` read-only.
 - **SMB 139:** disable (`smb ports = 445`) unless a client in the inventory needs NetBIOS.
 - **SMB 445:** keep only for inventoried LAN clients: `interfaces = <LAN interface/mask> lo`
   (`lo` is required with `bind interfaces only = yes`, or local tools such as `smbpasswd` break),
