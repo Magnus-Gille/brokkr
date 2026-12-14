@@ -158,7 +158,8 @@ def sshd_view(config: dict[str, list[str]]) -> dict:
         "root_login": root if root in ROOT_LOGIN_VALUES else "unknown",
         "any_forwarding": (others_on or tcp_open) and not disabled,
         "forwarding_restricted_tunnel": tcp == "local" and bool(permitopen) and not others_on,
-        # None = kexalgorithms not reported (older fixtures / sshd), never a finding.
+        # None = no single kexalgorithms value (absent in fixtures), never a finding. Not meaningful where
+        # Tailscale SSH serves the port: tailscaled ignores sshd_config.
         "kex_pq_hybrid_offered": bool(pq) if kex else None,
         "kex_classical_fallback": any(k not in pq for k in kex) if kex else None,
         "max_auth_tries_low": (int(one("maxauthtries") or "6") < 5) if (one("maxauthtries") or "6").isdigit() else False,
