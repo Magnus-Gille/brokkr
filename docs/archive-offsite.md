@@ -175,12 +175,18 @@ BROKKR_ARCHIVE_DELIVERY_ENV=/home/operator/.config/brokkr/env \
 # … then the same command with --apply
 ```
 
-The preflight runs the shipped script's `--validate` on the node against the real
-config. That reads only the local rclone config dump and the archive, and writes no
-state or log. The deploy refuses an archive config that sets `ARCHIVE_LOG`, because
-the unit can write only the state directory. It also refuses an archive config,
-archive, manifest, or rclone binary under `/tmp` or `/var/tmp`, which `PrivateTmp=yes`
-hides from the unit. This check is lexical and does not follow symlinks. `--apply` enables
+The preflight runs the shipped script's `--validate` on the node under the same
+`env -i HOME=... PATH=... LANG=C.UTF-8 ARCHIVE_RCLONE=...` allowlist prefix as the
+installed unit, passing both `--config` and `--delivery-env`. The unit never uses
+`EnvironmentFile=`; the script parses only the canonical `HEIMDALL_HUB_URL=` and
+`HEIMDALL_FLEET_TOKEN=` lines in-process and ignores every other variable in the shared
+delivery env file (such as `BASH_ENV`, `LD_AUDIT`, `SHELLOPTS`, or `PYTHONUSERBASE`).
+`--validate` reads only the local rclone config dump, delivery-env shape, and archive,
+and writes no state or log. The deploy refuses an archive config that sets `ARCHIVE_LOG`,
+because the unit can write only the state directory. It also refuses a delivery env,
+archive config, archive, manifest, or rclone binary under `/tmp` or `/var/tmp`, which
+`PrivateTmp=yes` hides from the unit. This check resolves symlinked parent directories
+as well as the lexical path (matching `deploy-archive-nearsite.sh`). `--apply` enables
 `brokkr-archive-verify.timer`, which runs on the 1st of each month at 03:30 plus up to
 2 h of random delay and catches up after downtime. Deploying does not start a
 verification, because one run re-reads the whole archive and takes hours. Start the

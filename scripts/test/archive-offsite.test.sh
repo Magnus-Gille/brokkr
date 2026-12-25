@@ -313,16 +313,48 @@ export MOCK_GNU="$TMP/gnu" MOCK_SSH_CALLS="$TMP/ssh-calls" MOCK_REQUEST_FILE="$T
 export ARCHIVE_NEARSITE_SSH=nas-operator@nas.example ARCHIVE_NEARSITE_DIR="$TMP/nas"
 export ARCHIVE_KEY_DRILL_DATE=2026-10-01 BROKKR_NOW_EPOCH=1792800000   # 2026-10-24
 SNAP="$TMP/state/archive-verify.json"
+DENV="$TMP/delivery.env"
+write_denv() { printf '%s\n' "$@" >"$DENV"; chmod 600 "$DENV"; }
+write_denv "HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels" "HEIMDALL_FLEET_TOKEN=secret-sentinel"
 verify() {
   rm -f "$MOCK_REQUEST_FILE" "$SNAP"
-  if OUT=$(env PATH="$TMP/bin:$PATH" PYTHONPATH="$TMP/python" HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels \
-    HEIMDALL_FLEET_TOKEN=secret-sentinel ARCHIVE_REMOTE=good "$@" bash "$SCRIPT" --verify 2>&1); then RC=0; else RC=$?; fi
+  if OUT=$(env PATH="$TMP/bin:$PATH" PYTHONPATH="$TMP/python" ARCHIVE_REMOTE=good "$@" bash "$SCRIPT" --delivery-env "$DENV" --verify 2>&1); then RC=0; else RC=$?; fi
 }
 row() { python3 -I -c 'import json,sys; d={c["name"]: c for c in json.load(open(sys.argv[1]))["checks"]}; c=d.get(sys.argv[2]); print(c["status"] + " " + c["detail"] if c else "absent")' "$SNAP" "$1"; }
 panel() { python3 -I -c 'import json,sys; b=json.load(open(sys.argv[1])); print(b["panel"], b["state"])' "$MOCK_REQUEST_FILE"; }
 
 OUT=$(env -u HEIMDALL_HUB_URL -u HEIMDALL_FLEET_TOKEN ARCHIVE_REMOTE=good bash "$SCRIPT" --verify 2>&1); RC=$?
-check "verify refuses without Heimdall delivery" '[ "$RC" -ne 0 ] && [[ "$OUT" == *"not configured"* ]]'
+check "verify refuses without --delivery-env" '[ "$RC" -ne 0 ] && [[ "$OUT" == *"--delivery-env FILE is required"* ]]'
+OUT=$(env HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels HEIMDALL_FLEET_TOKEN=secret-sentinel ARCHIVE_REMOTE=good bash "$SCRIPT" --verify 2>&1); RC=$?
+check "verify ignores ambient HEIMDALL_* without --delivery-env" '[ "$RC" -ne 0 ] && [[ "$OUT" == *"--delivery-env FILE is required"* ]]'
+
+# Delivery env hardening: shell/loader hooks and override keys in the shared file never take effect.
+printf 'touch %s\n' "$TMP/evil-bash-env" >"$TMP/evil.sh"
+write_denv \
+  "HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels" \
+  "HEIMDALL_FLEET_TOKEN=secret-sentinel" \
+  "BASH_ENV=$TMP/evil.sh" \
+  "LD_AUDIT=$TMP/nonexistent-audit.so" \
+  "SHELLOPTS=xtrace" \
+  "PYTHONUSERBASE=$TMP/evil-py" \
+  "ARCHIVE_REMOTE=plain" \
+  "RCLONE_CONFIG=/nonexistent/rclone.conf"
+expect 0 "validate accepts delivery env carrying BASH_ENV/LD_AUDIT/override keys" env ARCHIVE_REMOTE=good bash "$SCRIPT" --delivery-env "$DENV" --validate
+check "BASH_ENV in delivery env had no effect on validate" '[ ! -e "$TMP/evil-bash-env" ]'
+verify
+check "verify succeeds with BASH_ENV/LD_AUDIT/override keys in delivery env" '[ "$RC" = 0 ] && [ "$(panel)" = "archive-verify-node-a pass" ] && [ ! -e "$TMP/evil-bash-env" ]'
+write_denv "export HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels" "HEIMDALL_FLEET_TOKEN=secret-sentinel"
+expect 1 "non-canonical export HEIMDALL_HUB_URL in delivery env refused" env ARCHIVE_REMOTE=good bash "$SCRIPT" --delivery-env "$DENV" --validate
+write_denv "HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels" "HEIMDALL_FLEET_TOKEN=secret-sentinel" "HEIMDALL_FLEET_TOKEN=secret-two"
+expect 1 "duplicate HEIMDALL_FLEET_TOKEN in delivery env refused" env ARCHIVE_REMOTE=good bash "$SCRIPT" --delivery-env "$DENV" --validate
+write_denv "HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels" "HEIMDALL_FLEET_TOKEN=secret-sentinel"
+chmod 644 "$DENV"
+expect 1 "world-readable delivery env refused" env ARCHIVE_REMOTE=good bash "$SCRIPT" --delivery-env "$DENV" --validate
+chmod 600 "$DENV"
+ln -sf "$DENV" "$TMP/link-delivery.env"
+expect 1 "symlinked delivery env refused" env ARCHIVE_REMOTE=good bash "$SCRIPT" --delivery-env "$TMP/link-delivery.env" --validate
+expect 1 "relative delivery env path refused" env ARCHIVE_REMOTE=good bash "$SCRIPT" --delivery-env "delivery.env" --validate
+write_denv "HEIMDALL_HUB_URL=http://heimdall.invalid/api/panels" "HEIMDALL_FLEET_TOKEN=secret-sentinel"
 
 verify
 check "healthy verify exits 0 and delivers a per-node panel" '[ "$RC" = 0 ] && [ "$(panel)" = "archive-verify-node-a pass" ]'
