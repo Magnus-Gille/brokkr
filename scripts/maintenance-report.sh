@@ -43,6 +43,15 @@
 #         ignored and an entry matching no active node is reported, both in the
 #         Telegram alert, so a typo cannot silently disable the alert.
 #
+#         BROKKR_OBSERVE_NODES  Optional, empty by default. A whitespace-
+#         separated list of host/node IDs (registry node name, short host name,
+#         or ssh_alias; letters, digits, dot, underscore, hyphen) that are
+#         polled with a least-privilege forced-command SSH probe (`true`,
+#         `os-probe`, `reboot-pkgs`) as BROKKR_OBSERVE_USER (default
+#         `brokkr-observe`) instead of running a shell probe as DEPLOY_USER.
+#         Real IDs are never committed. Invalid or unmatched entries are
+#         reported in the Telegram alert so a typo cannot silently fall back.
+#
 #   deps  Weekly. Run `npm outdated` across every service repo checked out under
 #         ~/repos and report counts (total + major bumps) to Munin. DETECT +
 #         REPORT ONLY — never auto-applies (per the auto-ops debate verdict).
@@ -91,6 +100,7 @@ trap cleanup_registry_snapshot EXIT
 REGISTRY_JS="$SCRIPT_DIR/lib/registry.js"
 REPOS_DIR="${REPOS_DIR:-$HOME/repos}"
 DEPLOY_USER="${DEPLOY_USER:-brokkr}"
+BROKKR_OBSERVE_USER="${BROKKR_OBSERVE_USER:-brokkr-observe}"
 
 # shellcheck source=scripts/lib/munin.sh
 source "$SCRIPT_DIR/lib/munin.sh"
@@ -487,15 +497,15 @@ PROBE
 SSH_OPTS=(-o ConnectTimeout=6 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 
 resolve_remote() {
-  local host="$1" alias="${2:-}" short="${1%%.*}" bare="${1%.local}"
+  local host="$1" alias="${2:-}" ssh_user="${3:-$DEPLOY_USER}" short="${1%%.*}" bare="${1%.local}"
   if [[ "$short" == "$LOCAL_HOST" ]]; then echo "LOCAL"; return 0; fi
-  if ssh "${SSH_OPTS[@]}" "$DEPLOY_USER@$host" true 2>/dev/null; then
-    echo "$DEPLOY_USER@$host"; return 0; fi
-  if [[ "$bare" != "$host" ]] && ssh "${SSH_OPTS[@]}" "$DEPLOY_USER@$bare" true 2>/dev/null; then
-    echo "$DEPLOY_USER@$bare"; return 0; fi
+  if ssh "${SSH_OPTS[@]}" "$ssh_user@$host" true 2>/dev/null; then
+    echo "$ssh_user@$host"; return 0; fi
+  if [[ "$bare" != "$host" ]] && ssh "${SSH_OPTS[@]}" "$ssh_user@$bare" true 2>/dev/null; then
+    echo "$ssh_user@$bare"; return 0; fi
   if [[ -n "$alias" && "$alias" != "$host" && "$alias" != "$bare" ]] && \
-     ssh "${SSH_OPTS[@]}" "$DEPLOY_USER@$alias" true 2>/dev/null; then
-    echo "$DEPLOY_USER@$alias"; return 0; fi
+     ssh "${SSH_OPTS[@]}" "$ssh_user@$alias" true 2>/dev/null; then
+    echo "$ssh_user@$alias"; return 0; fi
   return 1
 }
 
@@ -611,9 +621,42 @@ run_os() {
     any_action=true
   fi
 
+  # BROKKR_OBSERVE_NODES: whitespace-separated host/node IDs polled via a
+  # forced-command SSH user (BROKKR_OBSERVE_USER, default brokkr-observe) using
+  # literal `true`, `os-probe`, and `reboot-pkgs` commands.
+  local OBSERVE_NODES=() ob_list ob_raw ob_id ob_bad=false ob_user_ok=true
+  local ob_user_re='^[A-Za-z_][A-Za-z0-9._-]*$'
+  ob_raw="$(printf '%s' "${BROKKR_OBSERVE_NODES:-}" | tr -s '[:space:]' ' ')"
+  if [[ -n "${ob_raw// /}" ]]; then
+    if [[ ! "$BROKKR_OBSERVE_USER" =~ $ob_user_re ]]; then
+      ob_user_ok=false
+      echo "WARNING: BROKKR_OBSERVE_USER is invalid; forced-command hosts will not fall back to DEPLOY_USER" >&2
+      alerts+=$'\n'"⚠️ BROKKR_OBSERVE_USER is invalid; forced-command hosts skipped"
+      any_action=true
+    fi
+    read -r -a ob_list <<<"$ob_raw"
+    for ob_id in "${ob_list[@]}"; do
+      if [[ "$ob_id" =~ $an_re ]]; then
+        OBSERVE_NODES+=("$ob_id")
+        if [[ "$KNOWN_IDS" != *" $ob_id "* ]]; then
+          echo "WARNING: BROKKR_OBSERVE_NODES lists '$ob_id', which matches no active registry node" >&2
+          alerts+=$'\n'"⚠️ BROKKR_OBSERVE_NODES lists '$ob_id', which matches no active registry node"
+          any_action=true
+        fi
+      else
+        ob_bad=true
+      fi
+    done
+  fi
+  if $ob_bad; then
+    echo "WARNING: BROKKR_OBSERVE_NODES has an invalid entry (ignored)" >&2
+    alerts+=$'\n'"⚠️ BROKKR_OBSERVE_NODES has an invalid entry (ignored)"
+    any_action=true
+  fi
+
   for entry in "${ENTRIES[@]}"; do
     local tier="${entry%%|*}" rest="${entry#*|}"
-    local host="${rest%%|*}" nname="" nalias="" listed=false
+    local host="${rest%%|*}" nname="" nalias="" listed=false use_observe=false
     if [[ "$rest" == *"|"* ]]; then
       local tail="${rest#*|}"
       nname="${tail%%|*}"
@@ -631,8 +674,26 @@ run_os() {
            ( -n "$nalias" && ( "$an_id" == "$nalias" || "$an_id" == "${nalias%%.*}" ) ) ]] && listed=true
       done
     fi
+    if [[ ${#OBSERVE_NODES[@]} -gt 0 ]]; then
+      for ob_id in "${OBSERVE_NODES[@]}"; do
+        [[ "$ob_id" == "$short" || ( -n "$nname" && "$ob_id" == "$nname" ) || \
+           ( -n "$nalias" && ( "$ob_id" == "$nalias" || "$ob_id" == "${nalias%%.*}" ) ) ]] && use_observe=true
+      done
+    fi
     echo "▶ $host ($tier)"
-    if target="$(resolve_remote "$host" "$nalias")"; then
+    if $use_observe && ! $ob_user_ok; then
+      target=""; blob=""
+    elif $use_observe; then
+      if target="$(resolve_remote "$host" "$nalias" "$BROKKR_OBSERVE_USER")"; then
+        if [[ "$target" == "LOCAL" ]]; then
+          blob="$(bash -c "$probe" 2>/dev/null || true)"
+        else
+          blob="$(ssh "${SSH_OPTS[@]}" "$target" os-probe 2>/dev/null || true)"
+        fi
+      else
+        target=""; blob=""
+      fi
+    elif target="$(resolve_remote "$host" "$nalias")"; then
       if [[ "$target" == "LOCAL" ]]; then
         blob="$(bash -c "$probe" 2>/dev/null || true)"
       else
@@ -820,7 +881,7 @@ run_os() {
     # node-tier OS status is recorded to Munin but not alerted, to avoid surprise
     # alert storms on newly-monitored inference hosts.
     if [[ "$tier" == "deploy" ]]; then
-      [[ "$rr" == "yes" ]] && { alerts+=$'\n'"🔁 $short needs a REBOOT ($rrpkgs pkg(s)): $(ssh_pkglist "$target")"; any_action=true; }
+      [[ "$rr" == "yes" ]] && { alerts+=$'\n'"🔁 $short needs a REBOOT ($rrpkgs pkg(s)): $(ssh_pkglist "$target" "$use_observe")"; any_action=true; }
       [[ "${sec:-0}" -gt 0 ]] 2>/dev/null && { alerts+=$'\n'"🔒 $short has $sec security update(s) still pending"; any_action=true; }
       [[ "${uu:-0}" -eq 0 ]] 2>/dev/null && { alerts+=$'\n'"❗ $short: unattended-upgrades NOT installed"; any_action=true; }
       [[ "${disk:-0}" -ge "$DISK_WARN_PCT" ]] 2>/dev/null && { alerts+=$'\n'"💾 $short disk at ${disk}%"; any_action=true; }
@@ -861,9 +922,10 @@ run_os() {
 
 # Best-effort fetch of the reboot-required package list for the alert.
 # Arg is a resolved target from resolve_remote ("LOCAL" or user@host).
-ssh_pkglist() {  # target
-  local target="$1" cmd='head -3 /var/run/reboot-required.pkgs 2>/dev/null | tr "\n" "," | sed "s/,$//"'
+ssh_pkglist() {  # target [use_observe]
+  local target="$1" use_observe="${2:-false}" cmd='head -3 /var/run/reboot-required.pkgs 2>/dev/null | tr "\n" "," | sed "s/,$//"'
   if [[ "$target" == "LOCAL" ]]; then bash -c "$cmd" 2>/dev/null || true
+  elif [[ "$use_observe" == true ]]; then ssh "${SSH_OPTS[@]}" "$target" reboot-pkgs 2>/dev/null || true
   else ssh "${SSH_OPTS[@]}" "$target" "$cmd" 2>/dev/null || true; fi
 }
 

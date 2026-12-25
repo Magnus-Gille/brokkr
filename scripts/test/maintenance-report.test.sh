@@ -697,5 +697,142 @@ env \
 check "BROKKR_ALERT_UNREACHABLE_NODES flags truncated IP first octet as unmatched" \
   out_has "BROKKR_ALERT_UNREACHABLE_NODES lists '198', which matches no active registry node"
 
+# BROKKR-135: BROKKR_OBSERVE_NODES polls matching hosts via forced-command SSH
+# user (default brokkr-observe) using literal true, os-probe, and reboot-pkgs.
+mkdir -p "$TMP/obin"
+cat >"$TMP/obin/hostname" <<'MOCK'
+#!/usr/bin/env bash
+printf 'control-host\n'
+MOCK
+cat >"$TMP/obin/curl" <<'MOCK'
+#!/usr/bin/env bash
+cat >/dev/null
+printf 'data: {}\n'
+MOCK
+cat >"$TMP/obin/ssh" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_SSH_LOG"
+target=""
+for a in "$@"; do
+  case "$a" in *@*) target="$a"; break ;; esac
+done
+cmd="${!#}"
+if [[ "$cmd" == true ]]; then
+  if [[ "$target" == brokkr-observe@alpha-ssh || "$target" == brokkr-observe@198.51.100.10 ]]; then exit 0; fi
+  if [[ "$target" == brokkr@other-host ]]; then exit 0; fi
+  exit 255
+fi
+if [[ "$target" == brokkr-observe@* && "$cmd" == os-probe ]]; then
+  cat <<'OUT'
+REBOOT=yes
+REBOOT_PKGS=2
+UU_INSTALLED=1
+SEC_PENDING=0
+ALL_PENDING=0
+DISK=62
+KERNEL=7.0.0-56-generic
+GUARDED_REBOOT=present
+GUARDED_REBOOT_LAST_ACTION=none
+GUARDED_REBOOT_LAST_EPOCH=1766000000
+GUARDED_REBOOT_REBOOTS_24H=0
+GUARDED_REBOOT_DEFERRALS_24H=0
+GUARDED_REBOOT_ALERTS_24H=0
+GUARDED_REBOOT_ISSUES_24H=0
+GUARDED_REBOOT_HEALTH_ISSUES_24H=0
+GUARDED_REBOOT_LAST_REBOOT_EPOCH=0
+GUARDED_REBOOT_UNRECOVERED=0
+GUARDED_REBOOT_LATCHED=0
+FW_MECH=fwupd
+FW_STATUS=current
+FW_PENDING=0
+FW_CUR=
+FW_LAT=
+FW_DETAIL=
+OUT
+  exit 0
+fi
+if [[ "$target" == brokkr-observe@* && "$cmd" == reboot-pkgs ]]; then
+  printf 'linux-image-7.0.0-56-generic,linux-base\n'
+  exit 0
+fi
+if [[ "$target" == brokkr@other-host ]]; then
+  cat <<'OUT'
+REBOOT=no
+REBOOT_PKGS=0
+UU_INSTALLED=1
+SEC_PENDING=0
+ALL_PENDING=0
+DISK=40
+KERNEL=6.12.0
+FW_MECH=none
+FW_STATUS=current
+FW_PENDING=0
+FW_CUR=
+FW_LAT=
+FW_DETAIL=
+OUT
+  exit 0
+fi
+exit 255
+MOCK
+chmod +x "$TMP/obin/hostname" "$TMP/obin/curl" "$TMP/obin/ssh"
+cat >"$TMP/services-obs.json" <<'JSON'
+{
+  "components": [{"name":"svc","repo":"svc","host":"other-host","deploy":true,"scan":false}],
+  "nodes": [
+    {"name":"alpha-node","hostname":"198.51.100.10","ssh_alias":"alpha-ssh","status":"active"}
+  ]
+}
+JSON
+: >"$TMP/ssh.log"
+env \
+  PATH="$TMP/obin:$PATH" \
+  MOCK_SSH_LOG="$TMP/ssh.log" \
+  MUNIN_TOKEN="fixture-token" \
+  REGISTRY_PATH="$TMP/services-obs.json" \
+  REGISTRY_NO_GIT=1 \
+  REPOS_DIR="$TMP/repos" \
+  RATATOSKR_ENV="$TMP/none.env" NOTIFY_ENV="$TMP/none.env" \
+  BROKKR_OBSERVE_NODES="alpha-node" \
+  bash "$ROOT/scripts/maintenance-report.sh" os --dry-run >"$TMP/os.out" 2>&1
+check "BROKKR_OBSERVE_NODES reports forced-command node status" \
+  out_has "  alpha-node: security_pending=0, all_pending=0, reboot=yes, disk=62%"
+check "BROKKR_OBSERVE_NODES invokes literal os-probe as brokkr-observe" \
+  grep -q 'brokkr-observe@198.51.100.10 os-probe' "$TMP/ssh.log"
+check "unlisted host keeps DEPLOY_USER and shell probe" \
+  out_has "  other-host: security_pending=0, all_pending=0, reboot=no, disk=40%"
+
+: >"$TMP/ssh.log"
+env \
+  PATH="$TMP/obin:$PATH" \
+  MOCK_SSH_LOG="$TMP/ssh.log" \
+  MUNIN_TOKEN="fixture-token" \
+  REGISTRY_PATH="$TMP/services-obs.json" \
+  REGISTRY_NO_GIT=1 \
+  REPOS_DIR="$TMP/repos" \
+  RATATOSKR_ENV="$TMP/none.env" NOTIFY_ENV="$TMP/none.env" \
+  BROKKR_OBSERVE_NODES="alpha-node" \
+  BROKKR_OBSERVE_USER="bad user!" \
+  bash "$ROOT/scripts/maintenance-report.sh" os --dry-run >"$TMP/os.out" 2>&1
+check "invalid BROKKR_OBSERVE_USER warns and does not fall back to DEPLOY_USER" \
+  out_has "BROKKR_OBSERVE_USER is invalid"
+check "invalid BROKKR_OBSERVE_USER skips ssh for observe node" \
+  not grep -q 'alpha-ssh' "$TMP/ssh.log"
+
+env \
+  PATH="$TMP/obin:$PATH" \
+  MOCK_SSH_LOG="$TMP/ssh.log" \
+  MUNIN_TOKEN="fixture-token" \
+  REGISTRY_PATH="$TMP/services-obs.json" \
+  REGISTRY_NO_GIT=1 \
+  REPOS_DIR="$TMP/repos" \
+  RATATOSKR_ENV="$TMP/none.env" NOTIFY_ENV="$TMP/none.env" \
+  BROKKR_OBSERVE_NODES="missing-node bad!entry" \
+  bash "$ROOT/scripts/maintenance-report.sh" os --dry-run >"$TMP/os.out" 2>&1
+check "BROKKR_OBSERVE_NODES flags unmatched node" \
+  out_has "BROKKR_OBSERVE_NODES lists 'missing-node', which matches no active registry node"
+check "BROKKR_OBSERVE_NODES flags invalid entry" \
+  out_has "BROKKR_OBSERVE_NODES has an invalid entry"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
