@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { validateMaintenanceExecutionResult } from
   "./maintenance-execution-result.mjs";
 
@@ -47,6 +48,18 @@ async function readBoundedStdin() {
   return Buffer.concat(chunks, size);
 }
 
+/**
+ * Pure mode/owner predicate for the credential file. 0400/0600 are accepted for
+ * a trusted owner; 0440 (systemd's ACL mask under LoadCredential) only when the
+ * file is root:root, so a non-root owner can never widen read access to a group.
+ */
+export function credentialModeAllowed(stat, trustedOwners) {
+  const mode = stat.mode & 0o7777;
+  if (!trustedOwners.has(stat.uid)) return false;
+  if (mode === 0o400 || mode === 0o600) return true;
+  return mode === 0o440 && stat.uid === 0 && stat.gid === 0;
+}
+
 function readProtectedConfig() {
   const directory = process.env.CREDENTIALS_DIRECTORY;
   if (!directory || !path.isAbsolute(directory)) fail("config_missing");
@@ -76,9 +89,7 @@ function readProtectedConfig() {
     if (error?.code === "ENOENT") fail("config_missing");
     fail("config_unsafe");
   }
-  const mode = stat.mode & 0o7777;
-  if (!stat.isFile() || !trustedOwners.has(stat.uid) ||
-      ![0o400, 0o600].includes(mode) ||
+  if (!stat.isFile() || !credentialModeAllowed(stat, trustedOwners) ||
       stat.size < 2 || stat.size > MAX_CONFIG_BYTES) {
     fs.closeSync(descriptor);
     fail("config_unsafe");
@@ -226,42 +237,53 @@ async function deliver(resultBytes, result, transport) {
   fail("delivery_transport_failure");
 }
 
-try {
-  if (process.argv.length !== 2) fail("arguments_forbidden");
-  const resultBytes = await readBoundedStdin();
-  let result;
+const isEntrypoint = (() => {
+  if (!process.argv[1] || process.argv[1] === "-") return false;
   try {
-    result = JSON.parse(resultBytes.toString("utf8"));
-    validateMaintenanceExecutionResult(result);
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
   } catch {
-    fail("result_invalid");
+    return false;
   }
-  if (result.source.source_id !== "brokkr-maintenance") {
-    fail("result_source_invalid");
+})();
+
+if (isEntrypoint) {
+  try {
+    if (process.argv.length !== 2) fail("arguments_forbidden");
+    const resultBytes = await readBoundedStdin();
+    let result;
+    try {
+      result = JSON.parse(resultBytes.toString("utf8"));
+      validateMaintenanceExecutionResult(result);
+    } catch {
+      fail("result_invalid");
+    }
+    if (result.source.source_id !== "brokkr-maintenance") {
+      fail("result_source_invalid");
+    }
+    const transport = validateConfig(readProtectedConfig());
+    if (!transport.enabled) {
+      process.stdout.write(`${JSON.stringify({
+        kind: "maintenance-execution-result-delivery",
+        schema_version: "v1",
+        delivered: false,
+        reason: "delivery_disabled",
+        result_id: result.result_id,
+      })}\n`);
+    } else {
+      await deliver(resultBytes, result, transport);
+      process.stdout.write(`${JSON.stringify({
+        kind: "maintenance-execution-result-delivery",
+        schema_version: "v1",
+        delivered: true,
+        result_id: result.result_id,
+        result_digest: result.result_digest,
+        execution_epoch: result.execution_epoch,
+      })}\n`);
+    }
+  } catch (error) {
+    const code = error instanceof DeliveryError ?
+      error.message : "internal_failure";
+    process.stderr.write(`maintenance-result-delivery: ${code}\n`);
+    process.exitCode = 1;
   }
-  const transport = validateConfig(readProtectedConfig());
-  if (!transport.enabled) {
-    process.stdout.write(`${JSON.stringify({
-      kind: "maintenance-execution-result-delivery",
-      schema_version: "v1",
-      delivered: false,
-      reason: "delivery_disabled",
-      result_id: result.result_id,
-    })}\n`);
-  } else {
-    await deliver(resultBytes, result, transport);
-    process.stdout.write(`${JSON.stringify({
-      kind: "maintenance-execution-result-delivery",
-      schema_version: "v1",
-      delivered: true,
-      result_id: result.result_id,
-      result_digest: result.result_digest,
-      execution_epoch: result.execution_epoch,
-    })}\n`);
-  }
-} catch (error) {
-  const code = error instanceof DeliveryError ?
-    error.message : "internal_failure";
-  process.stderr.write(`maintenance-result-delivery: ${code}\n`);
-  process.exitCode = 1;
 }
