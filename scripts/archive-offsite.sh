@@ -2,26 +2,37 @@
 # Brokkr · append-only encrypted off-site copy of an immutable archive, and its
 # periodic verification. See docs/archive-offsite.md.
 #
-#   archive-offsite.sh [--config FILE] --validate | --dry-run | --push | --check | --verify
+#   archive-offsite.sh [--config FILE] [--delivery-env FILE] --validate | --dry-run | --push | --check | --verify
 #
 # --push never deletes or overwrites remote objects (rclone copy --immutable), uploads
 # the sha256 manifest beside the archive, then runs cryptcheck. --verify (monthly, from
 # brokkr-archive-verify.timer) re-proves the copy and reports a per-node Heimdall panel
 # that keeps copy, integrity, and restore evidence separate. Every mode first refuses a
 # remote that is not crypt with encrypted names, a salt, and base32768 names.
+#
+# The unit starts this script with `env -i`, so nothing a shared env file sets can reach
+# it. For --verify, the Heimdall credential is read here from --delivery-env FILE with
+# bash builtins only (no subprocess gets a value on its command line): the two canonical
+# lines HEIMDALL_HUB_URL= and HEIMDALL_FLEET_TOKEN=, each exactly once; every other line
+# is ignored. Only heimdall/push.sh receives the two values, and nothing prints them.
+# The process environment is never a source of the Heimdall credential.
+set +o xtrace +o verbose
+unset BASH_ENV ENV HEIMDALL_HUB_URL HEIMDALL_FLEET_TOKEN
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 STATE_DIR="${BROKKR_STATE_DIR:-${HOME:-/var/lib/brokkr}/.local/state/brokkr}"
 
 die() { echo "brokkr archive-offsite: $*" >&2; exit 2; }
-usage() { die "usage: $0 [--config FILE] --validate|--dry-run|--push|--check|--verify"; }
+usage() { die "usage: $0 [--config FILE] [--delivery-env FILE] --validate|--dry-run|--push|--check|--verify"; }
 
 MODE=""
 CONFIG=""
+DELIVERY_ENV=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --config) [ "$#" -ge 2 ] || usage; CONFIG=$2; shift 2 ;;
+    --delivery-env) [ "$#" -ge 2 ] || usage; DELIVERY_ENV=$2; shift 2 ;;
     --validate|--dry-run|--push|--check|--verify) [ -z "$MODE" ] || usage; MODE=$1; shift ;;
     *) usage ;;
   esac
@@ -34,15 +45,21 @@ done
 CONFIG_KEYS=" ARCHIVE_SRC ARCHIVE_MANIFEST ARCHIVE_REMOTE ARCHIVE_NAME ARCHIVE_RCLONE ARCHIVE_LOG \
 ARCHIVE_BWLIMIT ARCHIVE_RESTORE_SAMPLES ARCHIVE_NEARSITE ARCHIVE_NEARSITE_SSH ARCHIVE_NEARSITE_DIR \
 ARCHIVE_KEY_DRILL_DATE ARCHIVE_NODE "
-load_config() {
-  local file=$1 meta line key value seen=" "
-  local sq_re=$'^\'([^\']*)\'$' dq_re=$'^"([^"\\$`]*)"$' bad_re=$'[\'"\\$`[:space:]]'
-  [ -f "$file" ] && [ ! -L "$file" ] || die "config must be a regular non-symlink file: $file"
+private_file() { # file label
+  local file=$1 label=$2 meta
+  [ -f "$file" ] && [ ! -L "$file" ] || die "$label must be a regular non-symlink file: $file"
   if ! meta=$(stat -c '%u %a' "$file" 2>/dev/null); then
-    meta=$(stat -f '%u %Lp' "$file" 2>/dev/null) || die "cannot inspect config: $file"
+    meta=$(stat -f '%u %Lp' "$file" 2>/dev/null) || die "cannot inspect $label: $file"
   fi
-  [ "${meta%% *}" = "$(id -u)" ] || die "config must be owned by the current user: $file"
-  case "${meta##* }" in *00) ;; *) die "config must have no group/other permissions: $file" ;; esac
+  [ "${meta%% *}" = "$(id -u)" ] || die "$label must be owned by the current user: $file"
+  case "${meta##* }" in *00) ;; *) die "$label must have no group/other permissions: $file" ;; esac
+  [ -r "$file" ] || die "$label must be readable by the current user: $file"
+}
+
+load_config() {
+  local file=$1 line key value seen=" "
+  local sq_re=$'^\'([^\']*)\'$' dq_re=$'^"([^"\\$`]*)"$' bad_re=$'[\'"\\$`[:space:]]'
+  private_file "$file" config
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue ;; esac
     [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "config line is not KEY=value: $file"
@@ -57,9 +74,39 @@ load_config() {
     fi
     printf -v "$key" '%s' "$value"
     export "${key?}"
-  done <"$file"
+  done <"$file" || die "cannot read config: $file"
 }
 [ -z "$CONFIG" ] || load_config "$CONFIG"
+
+# The delivery env is parsed here, in-process: bash builtins only, so no subprocess sees a
+# value on its command line, and nothing below prints one. Refusals name the key, never a
+# value. The values stay in these two variables and are handed to push.sh alone.
+DE_HUB="" DE_TOKEN=""
+load_delivery_env() {
+  local file=$1 line key hub_n=0 tok_n=0
+  local loose_re='^[[:space:]]*(export[[:space:]]+)?(HEIMDALL_HUB_URL|HEIMDALL_FLEET_TOKEN)[[:space:]]*='
+  local canon_re='^(HEIMDALL_HUB_URL|HEIMDALL_FLEET_TOKEN)=(.*)$'
+  [[ "$file" == /* ]] || die "--delivery-env must be an absolute path"
+  private_file "$file" "delivery env"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ $loose_re ]] || continue
+    key=${BASH_REMATCH[2]}
+    [[ "$line" =~ $canon_re ]] || die "delivery env: $key must be written exactly as $key=<value>"
+    if [ "$key" = HEIMDALL_HUB_URL ]; then
+      hub_n=$((hub_n + 1)); DE_HUB=${BASH_REMATCH[2]}
+    else
+      tok_n=$((tok_n + 1)); DE_TOKEN=${BASH_REMATCH[2]}
+    fi
+  done <"$file" || die "cannot read delivery env: $file"
+  [ "$hub_n" = 1 ] || die "delivery env must define HEIMDALL_HUB_URL exactly once"
+  [ "$tok_n" = 1 ] || die "delivery env must define HEIMDALL_FLEET_TOKEN exactly once"
+  [[ "$DE_HUB" =~ ^https?://[A-Za-z0-9._:/-]+$ ]] || die "delivery env: HEIMDALL_HUB_URL must be a non-empty plain http(s) endpoint"
+  [[ "$DE_TOKEN" =~ ^[[:alnum:]._~+/\-]+={0,2}$ ]] || die "delivery env: HEIMDALL_FLEET_TOKEN must be a non-empty single unquoted token"
+}
+if [ "$MODE" = --verify ] && [ -z "$DELIVERY_ENV" ]; then
+  die "Heimdall delivery is not configured (--delivery-env FILE is required for --verify)"
+fi
+if [ -n "$DELIVERY_ENV" ]; then load_delivery_env "$DELIVERY_ENV"; fi
 
 # rclone reads RCLONE_CONFIG_<REMOTE>_<OPTION> and other RCLONE_* variables as config
 # and flag overrides that `rclone config dump` does not show, so any of them could
@@ -220,7 +267,7 @@ if [ "$MODE" != --verify ]; then
 fi
 
 # ---- --verify: monthly re-proof, reported as one per-node Heimdall panel ----
-[ -n "${HEIMDALL_HUB_URL:-}" ] && [ -n "${HEIMDALL_FLEET_TOKEN:-}" ] || die "Heimdall delivery is not configured"
+[ -n "$DE_HUB" ] && [ -n "$DE_TOKEN" ] || die "Heimdall delivery is not configured (--delivery-env FILE is required for --verify)"
 # One panel per node, as for link health: a shared panel would let one node hide another.
 node_raw="${ARCHIVE_NODE:-$(hostname -s 2>/dev/null || hostname 2>/dev/null)}"
 node="$(printf '%s' "${node_raw%%.*}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-' | sed 's/^-*//; s/-*$//')"
@@ -457,6 +504,8 @@ overall=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["st
 note "verify complete: $overall → $snapshot"
 
 # A WARN/FAIL result is still evidence and is delivered; the exit code then records it.
+HEIMDALL_HUB_URL="$DE_HUB" \
+HEIMDALL_FLEET_TOKEN="$DE_TOKEN" \
 BROKKR_HEIMDALL_PANEL="archive-verify-$node" \
 BROKKR_HEIMDALL_LABEL="Archive Verification ($node)" \
 BROKKR_HEIMDALL_STAMP_PREFIX="archive-verify-" \

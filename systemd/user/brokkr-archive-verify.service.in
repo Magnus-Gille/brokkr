@@ -14,13 +14,17 @@ Type=oneshot
 # Rendered by deploy-archive-verify.sh with an exact full revision and the
 # operator's protected-file paths.
 WorkingDirectory=%h/.local/lib/brokkr/archive-verify/releases/@REVISION@
-# Provides HEIMDALL_HUB_URL + HEIMDALL_FLEET_TOKEN; required (delivery is the point).
-EnvironmentFile=@DELIVERY_ENV@
-# Absolute path verified at install time; the user manager PATH may lack ~/.local/bin.
-Environment=ARCHIVE_RCLONE=@RCLONE@
+# No EnvironmentFile=: the delivery env file is shared with other units, and a blacklist of
+# variables to strip from it can never be complete (loader hooks such as LD_AUDIT, the
+# interpreters' startup and user-site hooks, exported shell functions, tracing options).
+# Instead the script starts under `env -i` with an explicit allowlist (HOME, PATH, LANG,
+# ARCHIVE_RCLONE) and reads the file itself via --delivery-env, taking only the two
+# Heimdall values it needs, in-process and never on a command line. The command line
+# carries file paths only, no secret.
 # The archive config is parsed (never sourced) by the script and wins over the
-# environment, so the shared delivery env cannot redirect what is verified.
-ExecStart=%h/.local/lib/brokkr/archive-verify/releases/@REVISION@/scripts/archive-offsite.sh --config @ARCHIVE_CONFIG@ --verify
+# environment, so nothing can redirect what is verified.
+# ARCHIVE_RCLONE is the absolute path verified at install time; the unit PATH stays fixed.
+ExecStart=/usr/bin/env -i HOME=%h PATH=@UNIT_PATH@ LANG=@UNIT_LANG@ ARCHIVE_RCLONE=@RCLONE@ %h/.local/lib/brokkr/archive-verify/releases/@REVISION@/scripts/archive-offsite.sh --config @ARCHIVE_CONFIG@ --delivery-env @DELIVERY_ENV@ --verify
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=yes

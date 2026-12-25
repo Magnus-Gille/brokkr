@@ -125,14 +125,32 @@ fi
 # this preflight and vanish at run time. (The override exists only for the hermetic test,
 # whose fixtures may live under /tmp; ssh does not forward it.)
 tmp_roots=${BROKKR_ARCHIVE_PRIVATE_TMP_ROOTS:-/tmp /var/tmp}
-hidden_by_private_tmp() {
-  for root in $tmp_roots; do case $1 in "$root"|"$root"/*) return 0 ;; esac; done
+physical_dir() { ( cd -P "$1" 2>/dev/null && pwd -P ); }
+hidden_by_private_tmp() { # lexical path against each root, and against the root's physical path
+  for root in $tmp_roots; do
+    case $1 in "$root"|"$root"/*) return 0 ;; esac
+    proot=$(physical_dir "$root") || continue
+    case $1 in "$proot"|"$proot"/*) return 0 ;; esac
+  done
   return 1
 }
-if hidden_by_private_tmp "$ARCHIVE_CONFIG"; then refuse "archive config is under a temporary directory that PrivateTmp hides from the unit"; fi
+# A symlinked parent directory (or a directory that is itself a symlink) into a PrivateTmp
+# root hides a path although its lexical form does not: also test the resolved physical path.
+path_hidden() {
+  hidden_by_private_tmp "$1" && return 0
+  if [ -d "$1" ]; then
+    phys=$(physical_dir "$1") || return 1
+  else
+    phys_parent=$(physical_dir "$(dirname -- "$1")") || return 1
+    phys=$phys_parent/$(basename -- "$1")
+  fi
+  hidden_by_private_tmp "$phys"
+}
+if path_hidden "$ARCHIVE_CONFIG"; then refuse "archive config is under a temporary directory that PrivateTmp hides from the unit"; fi
+if path_hidden "$DELIVERY_ENV"; then refuse "delivery env is under a temporary directory that PrivateTmp hides from the unit"; fi
 for key in ARCHIVE_SRC ARCHIVE_MANIFEST ARCHIVE_RCLONE; do
   value=$(sed -n "s/^$key=//p" "$ARCHIVE_CONFIG" | tail -n 1 | tr -d "\"'")
-  if [ -n "$value" ] && hidden_by_private_tmp "$value"; then
+  if [ -n "$value" ] && path_hidden "$value"; then
     refuse "$key is under a temporary directory that PrivateTmp hides from the unit"
   fi
 done
@@ -142,15 +160,22 @@ for key in HEIMDALL_HUB_URL HEIMDALL_FLEET_TOKEN; do
   [ "$(grep -Ec "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$DELIVERY_ENV")" = 1 ] \
     || refuse "delivery env must define $key exactly once"
 done
-# systemd applies EnvironmentFile after Environment=, so this file (shared with other
-# brokkr units) must not be able to redirect what this unit runs or reads, for example
-# ARCHIVE_RCLONE or an rclone RCLONE_CONFIG_* override. Unrelated keys are allowed.
-forbidden='PATH|HOME|BROKKR_STATE_DIR|BROKKR_NOW_EPOCH|PYTHONPATH|PYTHONHOME|LD_PRELOAD|LD_LIBRARY_PATH|ARCHIVE_[A-Z0-9_]*|RCLONE_[A-Z0-9_]*'
-if bad_key=$(grep -Eo "^[[:space:]]*(export[[:space:]]+)?($forbidden)[[:space:]]*=" "$DELIVERY_ENV" | head -n 1) && [ -n "$bad_key" ]; then
-  refuse "delivery env must not set the verifier-controlling variable ${bad_key%%=*}"
-fi
-command -v python3 >/dev/null 2>&1 || refuse "python3 is required"
-command -v bash >/dev/null 2>&1 || refuse "bash is required"
+# There is deliberately no list of forbidden variables for this file (it is shared with
+# other brokkr units): the unit does not load it into an environment at all. It starts the
+# verifier under `env -i` and passes the file as --delivery-env, and the verifier takes only
+# the two Heimdall lines and ignores every other key, so an extra variable (LD_AUDIT,
+# BASH_ENV, PYTHONUSERBASE, an exported function, anything) cannot reach any process.
+# The unit starts the verifier as `env -i HOME=... PATH=$unit_path LANG=$unit_lang
+# ARCHIVE_RCLONE=$rclone_path`. The dependency probes and the shipped --validate run
+# through the same prefix, and the same values are rendered into the unit, so the
+# preflight and the unit cannot drift.
+unit_path=/usr/local/bin:/usr/bin:/bin
+unit_lang=C.UTF-8
+unit_env() { /usr/bin/env -i HOME="$HOME" PATH="$unit_path" LANG="$unit_lang" "$@"; }
+for tool in python3 bash; do
+  unit_env /bin/sh -c 'command -v "$1" >/dev/null 2>&1' sh "$tool" \
+    || refuse "$tool is not available on the unit's PATH ($unit_path)"
+done
 release_root=$HOME/.local/lib/brokkr/archive-verify
 release=$release_root/releases/$REVISION
 unit_dir=$config_home/systemd/user
@@ -170,7 +195,7 @@ resolve_rclone() {
   case $rclone_path in
     '') refuse "rclone is not installed on this node (looked in PATH and the rclone search path); install and configure the crypt remote first" ;;
     /*) safe_path "$rclone_path" || refuse "rclone path is not a plain absolute path"
-      if hidden_by_private_tmp "$rclone_path"; then refuse "rclone is under a temporary directory that PrivateTmp hides from the unit"; fi ;;
+      if path_hidden "$rclone_path"; then refuse "rclone is under a temporary directory that PrivateTmp hides from the unit"; fi ;;
     *) refuse "rclone resolved to a non-absolute command" ;;
   esac
 }
@@ -183,7 +208,7 @@ validate_archive() { # script path, or - to read the script from stdin
   vscript=$1
   # A script piped to `bash -s` has no BASH_SOURCE, so give stdin input a real file.
   if [ "$vscript" = - ]; then vscript=$vstate/archive-offsite.sh; cat >"$vscript"; fi
-  if vout=$(BROKKR_STATE_DIR="$vstate" ARCHIVE_RCLONE="$rclone_path" bash "$vscript" --config "$ARCHIVE_CONFIG" --validate 2>&1 </dev/null); then vrc=0; else vrc=$?; fi
+  if vout=$(unit_env BROKKR_STATE_DIR="$vstate" TMPDIR="$vstate" ARCHIVE_RCLONE="$rclone_path" bash "$vscript" --config "$ARCHIVE_CONFIG" --delivery-env "$DELIVERY_ENV" --validate 2>&1 </dev/null); then vrc=0; else vrc=$?; fi
   rm -rf "$vstate"
   if [ -n "$vout" ]; then printf '%s\n' "$vout" | sed 's/^/preflight: /'; fi
   [ "$vrc" = 0 ] || refuse "archive config or crypt remote rejected by the shipped verifier (--validate exit $vrc)"
@@ -275,7 +300,7 @@ validate_archive "$stage/scripts/archive-offsite.sh"
 # The payload is received and validated; only now change the node.
 render() {
   sed -e "s|@REVISION@|$REVISION|g" -e "s|@DELIVERY_ENV@|$DELIVERY_ENV|g" -e "s|@ARCHIVE_CONFIG@|$ARCHIVE_CONFIG|g" \
-    -e "s|@RCLONE@|$rclone_path|g" "$1" >"$2"
+    -e "s|@RCLONE@|$rclone_path|g" -e "s|@UNIT_PATH@|$unit_path|g" -e "s|@UNIT_LANG@|$unit_lang|g" "$1" >"$2"
 }
 render "$stage/systemd/user/$service_unit.in" "$stage/$service_unit"
 cp "$stage/systemd/user/$timer_unit" "$stage/$timer_unit"

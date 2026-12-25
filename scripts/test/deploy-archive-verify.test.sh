@@ -25,14 +25,22 @@ cp "$ROOT/scripts/lib/deploy-source.sh" "$REPO/scripts/lib/"
 cp "$ROOT/heimdall/push.sh" "$REPO/heimdall/"
 cp "$ROOT/systemd/user/"brokkr-archive-verify.* "$REPO/systemd/user/"
 echo "unrelated file that must never ship" > "$REPO/README.md"
+# The shipped script defines ONE fixed unit PATH constant; only the fixture copy substitutes temp dirs.
+SHIPPED_UNIT_PATH=/usr/local/bin:/usr/bin:/bin
+FIXTURE_UNIT_PATH="$BIN:$PYBIN:$TMP/sysbin"
+if [ "$(grep -c "^unit_path=$SHIPPED_UNIT_PATH\$" "$REPO/scripts/deploy-archive-verify.sh")" != 1 ]; then
+  echo "not ok - the deploy script does not define the unit PATH exactly once as a constant" >&2; exit 1
+fi
+sed "s#^unit_path=$SHIPPED_UNIT_PATH\$#unit_path=$FIXTURE_UNIT_PATH#" "$REPO/scripts/deploy-archive-verify.sh" >"$TMP/deploy.patched"
+cat "$TMP/deploy.patched" >"$REPO/scripts/deploy-archive-verify.sh"
 git init -q "$REPO"; git -C "$REPO" config user.name test; git -C "$REPO" config user.email test@example.invalid
 git -C "$REPO" add . ; git -C "$REPO" commit -qm fixture
 SHA="$(git -C "$REPO" rev-parse HEAD)"
 DEPLOY="$REPO/scripts/deploy-archive-verify.sh"
 
-# The remote PATH sees python3 only through a wrapper, so a developer machine that has a
-# real rclone next to its python3 cannot leak one into the "rclone missing" cases.
-REAL_PYTHON="$(command -v python3)"
+# The remote PATH sees python3 only through a wrapper pointing at the real interpreter
+# so it runs cleanly under `env -i` without caller-environment shims.
+REAL_PYTHON="$(python3 -I -c 'import sys; print(sys.executable)')"
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_PYTHON" >"$PYBIN/python3"
 chmod 755 "$PYBIN/python3"
 
@@ -92,15 +100,18 @@ FAKE
 chmod 755 "$BIN/"*
 
 # Fake rclone: only `config dump` is answered, as a crypt remote that archive-offsite.sh
-# accepts. The passwords are dummy sentinels that must never appear in any output. The
-# verifier refuses RCLONE_* variables, so a leak into the remote environment is recorded.
-cat >"$TMP/rclone.src" <<'FAKE'
+# accepts. The passwords are dummy sentinels that must never appear in any output. Because
+# preflight runs under `env -i`, call recording and encoding override use files instead of
+# ambient MOCK_* environment variables.
+cat >"$TMP/rclone.src" <<FAKE
 #!/usr/bin/env bash
-printf 'rclone %s\n' "$*" >>"$MOCK_CALLS"
-if compgen -e | grep -q '^RCLONE_'; then echo "rclone-env-leak" >>"$MOCK_CALLS"; fi
-if [[ "${1:-}" == config && "${2:-}" == dump ]]; then
+printf 'rclone %s\n' "\$*" >>"$CALLS"
+if compgen -e | grep -q '^RCLONE_'; then echo "rclone-env-leak" >>"$CALLS"; fi
+enc=base32768
+if [ -f "$TMP/mock-encoding" ]; then enc=\$(cat "$TMP/mock-encoding"); fi
+if [[ "\${1:-}" == config && "\${2:-}" == dump ]]; then
   cat <<JSON
-{"example-crypt":{"type":"crypt","remote":"example-base:archive","filename_encryption":"standard","directory_name_encryption":"true","password":"dummy-password-sentinel","password2":"dummy-salt-sentinel","filename_encoding":"${MOCK_ENCODING:-base32768}"},"example-base":{"type":"onedrive","drive_type":"personal","drive_id":"EXAMPLE"}}
+{"example-crypt":{"type":"crypt","remote":"example-base:archive","filename_encryption":"standard","directory_name_encryption":"true","password":"dummy-password-sentinel","password2":"dummy-salt-sentinel","filename_encoding":"\${enc}"},"example-base":{"type":"onedrive","drive_type":"personal","drive_id":"EXAMPLE"}}
 JSON
   exit 0
 fi
@@ -154,6 +165,7 @@ reset() {
   rm -f "$DELIVERY_ENV" "$CONFIG" "$RCBIN/rclone"
   : >"$CALLS"
   unset MOCK_ID_ROOT MOCK_LINGER MOCK_ENCODING MOCK_CP_FAIL MOCK_MV_FAIL MOCK_TAR_FAIL
+  rm -f "$TMP/mock-encoding"
   export BROKKR_EXPECTED_COMMIT="$SHA" BROKKR_ARCHIVE_DELIVERY_ENV="$DELIVERY_ENV"
   unset BROKKR_ARCHIVE_CONFIG
   cp "$TMP/rclone.src" "$RCBIN/rclone"; chmod 755 "$RCBIN/rclone"
@@ -254,6 +266,14 @@ refuses "archive config with a log path the unit cannot write refuses" "must not
 reset; printf 'ARCHIVE_SRC=/var/tmp/archive\n' >>"$CONFIG"
 BROKKR_ARCHIVE_PRIVATE_TMP_ROOTS=/var/tmp refuses "archive under a PrivateTmp-hidden directory refuses" "ARCHIVE_SRC is under a temporary directory that PrivateTmp hides" "$TARGET"
 reset
+mkdir -p "$TMP/private-env"
+cp -p "$DELIVERY_ENV" "$TMP/private-env/heimdall.env"
+chmod 600 "$TMP/private-env/heimdall.env"
+BROKKR_ARCHIVE_DELIVERY_ENV="$TMP/private-env/heimdall.env" BROKKR_ARCHIVE_PRIVATE_TMP_ROOTS="$TMP/private-env" refuses "delivery env under a PrivateTmp-hidden directory refuses" "delivery env is under a temporary directory that PrivateTmp hides" "$TARGET"
+ln -s "$TMP/private-env" "$TMP/env-link"
+BROKKR_ARCHIVE_DELIVERY_ENV="$TMP/env-link/heimdall.env" BROKKR_ARCHIVE_PRIVATE_TMP_ROOTS="$TMP/private-env" refuses "delivery env under a symlinked parent pointing into PrivateTmp refuses" "delivery env is under a temporary directory that PrivateTmp hides" "$TARGET"
+rm -rf "$TMP/env-link" "$TMP/private-env"
+reset
 BROKKR_ARCHIVE_PRIVATE_TMP_ROOTS="$RCBIN" refuses "rclone under a PrivateTmp-hidden directory refuses" "rclone is under a temporary directory that PrivateTmp hides" "$TARGET"
 reset; printf 'SURPRISE=1\n' >>"$CONFIG"
 refuses "archive config rejected by the shipped parser refuses" "rejected by the shipped verifier" "$TARGET"
@@ -266,8 +286,9 @@ refuses "disabled user lingering refuses" "linger" "$TARGET"
 reset; rm -f "$RCBIN/rclone"
 refuses "rclone missing refuses" "rclone is not installed" "$TARGET"
 check "rclone is never installed or invoked when missing" '[[ ! -e "$RCBIN/rclone" ]] && ! grep -q "^rclone" "$CALLS"'
-reset; export MOCK_ENCODING=base32
+reset; printf 'base32\n' >"$TMP/mock-encoding"
 refuses "crypt validation failure (filename_encoding base32) refuses" "filename_encoding must be base32768" "$TARGET"
+rm -f "$TMP/mock-encoding"
 check "crypt validation failure leaves no scratch state" '[[ -z "$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -print)" ]]'
 reset
 mkdir -p "$RELEASE"; echo precious >"$RELEASE/marker"
@@ -280,15 +301,12 @@ refuses_release() { # an existing release must be refused without touching syste
 refuses_release
 check "existing release directory is left untouched" '[[ "$(cat "$RELEASE/marker")" == precious && "$(find "$RELEASE" -type f | wc -l | tr -d " ")" -eq 1 ]]'
 
-# --- delivery env may not redirect the verifier; shared unrelated keys are fine -------------
-for forbidden in ARCHIVE_RCLONE ARCHIVE_SRC RCLONE_CONFIG RCLONE_CONFIG_EXAMPLE_TYPE BROKKR_STATE_DIR PATH; do
-  reset
-  printf '%b%s=/tmp/redirect\n' "$HEAD_ENV" "$forbidden" >"$DELIVERY_ENV"
-  refuses "delivery env setting $forbidden refuses" "verifier-controlling variable" "$TARGET"
-done
+# --- delivery env is never loaded as EnvironmentFile, so extra keys cannot affect the verifier ---
+printf 'touch %s\n' "$TMP/evil-bash-env" >"$TMP/evil.sh"
 reset
-printf '%bexport RCLONE_CONFIG=/tmp/x\n' "$HEAD_ENV" >"$DELIVERY_ENV"
-refuses "delivery env with an export-prefixed forbidden key refuses" "verifier-controlling variable" "$TARGET"
+printf '%bBASH_ENV=%s\nLD_AUDIT=/nonexistent-audit.so\nARCHIVE_RCLONE=/tmp/redirect\nARCHIVE_SRC=/tmp/redirect\nRCLONE_CONFIG=/tmp/redirect\nPATH=/tmp/redirect\nexport RCLONE_CONFIG=/tmp/x\n' "$HEAD_ENV" "$TMP/evil.sh" >"$DELIVERY_ENV"
+run "$TARGET"
+check "delivery env with BASH_ENV/LD_AUDIT/override keys passes dry-run under env -i" '[[ "$RC" -eq 0 && ! -e "$TMP/evil-bash-env" ]]'
 reset
 printf '%bHEIMDALL_FLEET_TOKEN=other-secret\n' "$HEAD_ENV" >"$DELIVERY_ENV"
 refuses "duplicate HEIMDALL_FLEET_TOKEN refuses" "exactly once" "$TARGET"
@@ -309,7 +327,7 @@ rm -f "$HOME_DIR/.config/brokkr/custom.conf"
 reset
 mv "$DELIVERY_ENV" "$HOME_DIR/.config/brokkr/env"
 BROKKR_ARCHIVE_DELIVERY_ENV="$HOME_DIR/.config/brokkr/env" run "$TARGET" --apply
-check "the delivery env path is a parameter (env instead of heimdall.env)" '[[ "$RC" -eq 0 ]] && grep -Fxq "EnvironmentFile=$HOME_DIR/.config/brokkr/env" "$SERVICE"'
+check "the delivery env path is a parameter (env instead of heimdall.env)" '[[ "$RC" -eq 0 ]] && grep -Fxq "ExecStart=/usr/bin/env -i HOME=%h PATH=$FIXTURE_UNIT_PATH LANG=C.UTF-8 ARCHIVE_RCLONE=$RCBIN/rclone %h/.local/lib/brokkr/archive-verify/releases/$SHA/scripts/archive-offsite.sh --config $CONFIG --delivery-env $HOME_DIR/.config/brokkr/env --verify" "$SERVICE" && ! grep -q "^EnvironmentFile=" "$SERVICE"'
 rm -f "$HOME_DIR/.config/brokkr/env"
 
 # --- --apply: install --------------------------------------------------------------------------
@@ -322,9 +340,9 @@ check "release holds exactly the verifier, push helper, templates, and rendered 
 check "unrelated repository files never ship" '[[ ! -e "$RELEASE/README.md" ]]'
 check "release files are executable where needed and private" '[[ -x "$RELEASE/scripts/archive-offsite.sh" && -x "$RELEASE/heimdall/push.sh" && "$(stat -c %a "$RELEASE" 2>/dev/null || stat -f %Lp "$RELEASE")" == 700 ]]'
 check "no staging directory is left behind" '[[ -z "$(find "$HOME_DIR/.local/lib/brokkr/archive-verify" -maxdepth 1 -name ".stage.*")" ]]'
-check "unit renders the exact SHA, delivery env, config, and rclone path" 'grep -Fxq "ExecStart=%h/.local/lib/brokkr/archive-verify/releases/$SHA/scripts/archive-offsite.sh --config $CONFIG --verify" "$SERVICE" && grep -Fxq "WorkingDirectory=%h/.local/lib/brokkr/archive-verify/releases/$SHA" "$SERVICE" && grep -Fxq "EnvironmentFile=$DELIVERY_ENV" "$SERVICE" && grep -Fxq "Environment=ARCHIVE_RCLONE=$RCBIN/rclone" "$SERVICE"'
+check "unit renders the exact SHA, env -i allowlist, delivery env, config, and rclone path" 'grep -Fxq "ExecStart=/usr/bin/env -i HOME=%h PATH=$FIXTURE_UNIT_PATH LANG=C.UTF-8 ARCHIVE_RCLONE=$RCBIN/rclone %h/.local/lib/brokkr/archive-verify/releases/$SHA/scripts/archive-offsite.sh --config $CONFIG --delivery-env $DELIVERY_ENV --verify" "$SERVICE" && grep -Fxq "WorkingDirectory=%h/.local/lib/brokkr/archive-verify/releases/$SHA" "$SERVICE" && ! grep -q "^EnvironmentFile=" "$SERVICE" && ! grep -q "^Environment=ARCHIVE_RCLONE=" "$SERVICE"'
 check "rendered unit has no leftover placeholders, system-only directives, or old layout" '! grep -Eq "@[A-Z_]+@|^OnFailure|^User=|^SupplementaryGroups|/opt/brokkr|/home/brokkr" "$SERVICE" && grep -Fxq NoNewPrivileges=yes "$SERVICE" && grep -Fxq PrivateTmp=yes "$SERVICE"'
-check "timer is installed from the template" 'cmp -s "$TIMER" "$REPO/systemd/user/brokkr-archive-verify.timer"'
+check "timer is installed from the template and keeps 1st-of-month schedule" 'cmp -s "$TIMER" "$REPO/systemd/user/brokkr-archive-verify.timer" && grep -q "OnCalendar=\\*-\\*-01 " "$TIMER"'
 check "existing unit is backed up as .previous-<SHA>" '[[ "$(cat "$SERVICE.previous-$SHA")" == "OLD SERVICE" ]]'
 check "systemd is reloaded, then the timer enabled" '[[ "$(line_of "^systemctl --user daemon-reload")" -lt "$(line_of "^systemctl --user enable --now brokkr-archive-verify.timer")" ]]'
 check "the service is NOT started during deploy" '! grep -Eq "^systemctl --user (start|restart|try-restart)" "$CALLS" && ! grep -q "^journalctl" "$CALLS"'
