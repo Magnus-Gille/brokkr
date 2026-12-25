@@ -12,7 +12,7 @@ SSH and pushes only the files that fit it.
 | `20auto-upgrades` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/20auto-upgrades` | Enables the stock `apt-daily` / `apt-daily-upgrade` timers to refresh package lists and run unattended-upgrades |
 | `50unattended-upgrades` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/50unattended-upgrades` | Security baseline: Debian-Security archive only, `Automatic-Reboot "false"` |
 | `51brokkr-claude-code` | all | `/etc/apt/apt.conf.d/51brokkr-claude-code` | Adds the Claude Code apt repository to the allowed origins (a drop-in, so it also works beside a distribution's own `50unattended-upgrades`, as on an Ubuntu host) |
-| `52brokkr-debian-updates` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/52brokkr-debian-updates` | Regular updates: Debian stable and stable-updates, the Raspberry Pi archive (kernel, firmware, `rpi-eeprom`), `gh` (stable channel) |
+| `52brokkr-debian-updates` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/52brokkr-debian-updates` | Regular updates: Debian stable and stable-updates, the Raspberry Pi archive (kernel, firmware, `rpi-eeprom`), `gh` (stable channel), and Tailscale (release-codename channel) |
 | `52brokkr-ubuntu-updates` | Ubuntu | `/etc/apt/apt.conf.d/52brokkr-ubuntu-updates` | Regular updates: Ubuntu `-updates` plus Tailscale (its release-codename channel), added beside the distribution's own `50unattended-upgrades` (release, `-security`, ESM) |
 
 On an Ubuntu host the distribution's `20auto-upgrades` and `50unattended-upgrades` are never
@@ -34,7 +34,7 @@ files), and a `52brokkr-*` drop-in already present there is removed and reported
   - Debian / Raspberry Pi OS (`52brokkr-debian-updates`): Debian `stable` (point releases) and
     `stable-updates`; the Raspberry Pi Foundation archive, which carries the Pi kernel, firmware
     and `rpi-eeprom` and is not part of Debian-Security; `gh` (the GitHub CLI, channel
-    `stable`). Debian-family hosts have no Tailscale apt repository, so none is admitted there.
+    `stable`); and Tailscale from its Debian release-codename channel (`codename=${distro_codename}`).
   - Ubuntu (`52brokkr-ubuntu-updates`): `-updates`, and Tailscale (a network-exposed daemon) from
     its release-codename channel (`codename=${distro_codename}`). Not `-backports`, not
     `-proposed`.

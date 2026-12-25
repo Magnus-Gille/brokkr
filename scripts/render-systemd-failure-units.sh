@@ -53,6 +53,7 @@ render() {
     -e "s|^User=brokkr$|User=$RUNTIME_USER|" \
     -e "s|^WorkingDirectory=/opt/brokkr$|WorkingDirectory=$DEPLOY_TARGET|" \
     -e "s|^Environment=REGISTRY_PATH=/opt/grimnir/services.json$|Environment=REGISTRY_PATH=$REGISTRY_PATH|" \
+    -e "s|^Environment=DEPLOY_USER=brokkr$|Environment=DEPLOY_USER=$RUNTIME_USER|" \
     -e "s|^EnvironmentFile=-/home/brokkr/.config/brokkr/env$|EnvironmentFile=-$RUNTIME_HOME/.config/brokkr/env|" \
     -e "s|^ExecStart=/opt/brokkr/|ExecStart=$DEPLOY_TARGET/|" \
     "$source" >"$tmp"

@@ -798,12 +798,17 @@ guard_busy_units() {
 
 # A package transaction, or its preparation by the stock apt timers, is running. Process names
 # only (the lookup prints PIDs and nothing else); no argv is ever read.
+# On Debian and Ubuntu the stock unattended-upgrades.service runs
+# `unattended-upgrade-shutdown --wait-for-signal` permanently from boot; Linux truncates its
+# /proc/<pid>/comm to 15 chars ("unattended-upgr"), colliding with an active unattended-upgrade
+# run. When unattended-upgrades.service is active with a positive MainPID, that single listener
+# PID is excluded; any additional PID (or an inactive/unknown service) still defers fail-closed.
 guard_apt_busy() {
-  local name rc found='' state unit
+  local name rc found='' state unit pids u_state u_pid pid extra
   if ! command -v pgrep >/dev/null 2>&1; then
     add_guard apt-busy "pgrep not found (failing closed)"; return 0
   fi
-  for name in dpkg apt apt-get unattended-upgr; do
+  for name in dpkg apt apt-get; do
     rc=0
     pgrep -x "$name" >/dev/null 2>&1 || rc=$?
     case "$rc" in
@@ -812,6 +817,29 @@ guard_apt_busy() {
       *) found="${found:+$found, }cannot look for $name (failing closed)" ;;
     esac
   done
+  rc=0
+  pids=$(pgrep -x unattended-upgr 2>/dev/null) || rc=$?
+  case "$rc" in
+    0)
+      u_state=$(systemctl is-active unattended-upgrades.service 2>/dev/null) || true
+      u_pid=''
+      if [ "$u_state" = active ]; then
+        u_pid=$(systemctl show -p MainPID --value unattended-upgrades.service 2>/dev/null) || u_pid=''
+      fi
+      if [ -n "$pids" ] && [ "$u_state" = active ] && [[ "$u_pid" =~ ^[1-9][0-9]*$ ]]; then
+        extra=0
+        while IFS= read -r pid; do
+          [ -n "$pid" ] || continue
+          if [ "$pid" != "$u_pid" ]; then extra=1; break; fi
+        done <<<"$pids"
+        if [ "$extra" -eq 1 ]; then found="${found:+$found, }unattended-upgr running"; fi
+      else
+        found="${found:+$found, }unattended-upgr running"
+      fi
+      ;;
+    1) ;;
+    *) found="${found:+$found, }cannot look for unattended-upgr (failing closed)" ;;
+  esac
   for unit in apt-daily-upgrade.service apt-daily.service; do
     state=$(systemctl is-active "$unit" 2>/dev/null) || true
     case "$state" in

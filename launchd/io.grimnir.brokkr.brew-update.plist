@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Brokkr · weekly Homebrew maintenance — LaunchAgent (runs on macOS workstations).
+  Auto-upgrades Homebrew formulae and reports outdated casks for manual upgrade;
+  see scripts/brew-update.sh and docs/brew-update.md.
+
+  __RELEASE__ and __HOME__ are substituted by launchd/install-brew-update.sh, which
+  copies the committed updater at HEAD into ~/.local/lib/brokkr/brew-update/releases/<sha>/.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.grimnir.brokkr.brew-update</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__RELEASE__/scripts/brew-update.sh</string>
+    </array>
+
+    <!-- Weekly: Sunday 11:00 local. launchd runs a missed calendar job on next wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
+        <key>Hour</key>
+        <integer>11</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/brokkr/brew-update.launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/brokkr/brew-update.launchd.log</string>
+</dict>
+</plist>

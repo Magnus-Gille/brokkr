@@ -487,12 +487,15 @@ PROBE
 SSH_OPTS=(-o ConnectTimeout=6 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 
 resolve_remote() {
-  local host="$1" short="${1%%.*}" bare="${1%.local}"
+  local host="$1" alias="${2:-}" short="${1%%.*}" bare="${1%.local}"
   if [[ "$short" == "$LOCAL_HOST" ]]; then echo "LOCAL"; return 0; fi
   if ssh "${SSH_OPTS[@]}" "$DEPLOY_USER@$host" true 2>/dev/null; then
     echo "$DEPLOY_USER@$host"; return 0; fi
   if [[ "$bare" != "$host" ]] && ssh "${SSH_OPTS[@]}" "$DEPLOY_USER@$bare" true 2>/dev/null; then
     echo "$DEPLOY_USER@$bare"; return 0; fi
+  if [[ -n "$alias" && "$alias" != "$host" && "$alias" != "$bare" ]] && \
+     ssh "${SSH_OPTS[@]}" "$DEPLOY_USER@$alias" true 2>/dev/null; then
+    echo "$DEPLOY_USER@$alias"; return 0; fi
   return 1
 }
 
@@ -548,28 +551,34 @@ run_os() {
   # Exception: nodes listed in BROKKR_ALERT_UNREACHABLE_NODES (runtime env, never
   # committed) ARE alerted when unreachable, like a deploy-tier host: the
   # guarded-reboot job may have rebooted them and they may not have come back.
-  local NODE_HOSTS=() NODE_NAMES=() KNOWN_IDS=" "
+  local NODE_HOSTS=() NODE_NAMES=() NODE_ALIASES=() KNOWN_IDS=" "
   while IFS='|' read -r n_name n_host n_alias _ n_status _rest; do
     [[ "$n_status" == "active" ]] || continue
     local nh="${n_host:-$n_alias}"
     [[ -n "$nh" ]] || continue
-    KNOWN_IDS+="$n_name ${nh%%.*} "
     local nshort="${nh%%.*}" dup=0 dh
-    [[ "$nshort" == "$LOCAL_HOST" ]] && continue
+    if [[ "$nh" =~ ^[0-9]+(\.[0-9]+){3}$ || "$nh" == *:* ]]; then
+      nshort="$n_name"
+    fi
+    KNOWN_IDS+="$n_name $nshort "
+    if [[ -n "$n_alias" ]]; then
+      KNOWN_IDS+="$n_alias ${n_alias%%.*} "
+    fi
+    [[ "$nshort" == "$LOCAL_HOST" || ( -n "$n_alias" && "${n_alias%%.*}" == "$LOCAL_HOST" ) ]] && continue
     for dh in "${DEPLOY_HOSTS[@]}"; do
-      [[ "${dh%%.*}" == "$nshort" ]] && { dup=1; break; }
+      [[ "${dh%%.*}" == "$nshort" || ( -n "$n_alias" && "${dh%%.*}" == "${n_alias%%.*}" ) ]] && { dup=1; break; }
     done
-    if [[ "$dup" == 0 ]]; then NODE_HOSTS+=("$nh"); NODE_NAMES+=("$n_name"); fi
+    if [[ "$dup" == 0 ]]; then NODE_HOSTS+=("$nh"); NODE_NAMES+=("$n_name"); NODE_ALIASES+=("$n_alias"); fi
   done < <(REGISTRY_PATH="$REGISTRY" QUERY=nodes \
     node --input-type=commonjs "$REGISTRY_JS")
 
-  # Combined, tier-tagged worklist: "deploy|host" and "node|host|name". Guard the
+  # Combined, tier-tagged worklist: "deploy|host" and "node|host|name|alias". Guard the
   # NODE_HOSTS expansion: it can be empty, and under `set -u` bash 3.2/4.3 abort
   # on "${empty[@]}"; this script deliberately supports bash 3.2+.
   local ENTRIES=() e ni=0
   for e in "${DEPLOY_HOSTS[@]}"; do ENTRIES+=("deploy|$e"); KNOWN_IDS+="${e%%.*} "; done
   if [[ ${#NODE_HOSTS[@]} -gt 0 ]]; then
-    for e in "${NODE_HOSTS[@]}"; do ENTRIES+=("node|$e|${NODE_NAMES[$ni]}"); ni=$((ni + 1)); done
+    for e in "${NODE_HOSTS[@]}"; do ENTRIES+=("node|$e|${NODE_NAMES[$ni]}|${NODE_ALIASES[$ni]}"); ni=$((ni + 1)); done
   fi
 
   local probe; probe="$(os_probe_cmd)"
@@ -604,16 +613,26 @@ run_os() {
 
   for entry in "${ENTRIES[@]}"; do
     local tier="${entry%%|*}" rest="${entry#*|}"
-    local host="${rest%%|*}" nname="" listed=false
-    [[ "$rest" == *"|"* ]] && nname="${rest#*|}"
+    local host="${rest%%|*}" nname="" nalias="" listed=false
+    if [[ "$rest" == *"|"* ]]; then
+      local tail="${rest#*|}"
+      nname="${tail%%|*}"
+      [[ "$tail" == *"|"* ]] && nalias="${tail#*|}"
+    fi
     local short="${host%%.*}" blob target
+    # IPv4/IPv6 literal hostnames must never truncate to their first octet (e.g. "100"),
+    # which collapses distinct nodes onto a single Munin key (BROKKR-190).
+    if [[ "$host" =~ ^[0-9]+(\.[0-9]+){3}$ || "$host" == *:* ]]; then
+      short="${nname:-$host}"
+    fi
     if [[ "$tier" == "node" && ${#ALERT_NODES[@]} -gt 0 ]]; then
       for an_id in "${ALERT_NODES[@]}"; do
-        [[ "$an_id" == "$short" || ( -n "$nname" && "$an_id" == "$nname" ) ]] && listed=true
+        [[ "$an_id" == "$short" || ( -n "$nname" && "$an_id" == "$nname" ) || \
+           ( -n "$nalias" && ( "$an_id" == "$nalias" || "$an_id" == "${nalias%%.*}" ) ) ]] && listed=true
       done
     fi
     echo "▶ $host ($tier)"
-    if target="$(resolve_remote "$host")"; then
+    if target="$(resolve_remote "$host" "$nalias")"; then
       if [[ "$target" == "LOCAL" ]]; then
         blob="$(bash -c "$probe" 2>/dev/null || true)"
       else

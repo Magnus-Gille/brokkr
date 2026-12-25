@@ -9,6 +9,7 @@ Type=oneshot
 User=brokkr
 WorkingDirectory=/opt/brokkr
 Environment=REGISTRY_PATH=/opt/grimnir/services.json
+Environment=DEPLOY_USER=brokkr
 ExecStart=/usr/bin/bash scripts/maintenance-report.sh os
 TimeoutStartSec=180
 

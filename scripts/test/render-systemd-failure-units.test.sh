@@ -34,6 +34,7 @@ check "renderer rewrites every runtime service user" 'grep -Fqx "User=operator" 
 check "renderer rewrites health runtime home and deploy target" 'grep -Fqx "WorkingDirectory=/srv/brokkr" "$OUT_DIR/brokkr-health.service" && grep -Fqx "EnvironmentFile=-/home/operator/.config/brokkr/env" "$OUT_DIR/brokkr-health.service" && grep -Fqx "ExecStart=/srv/brokkr/scripts/health-snapshot.sh" "$OUT_DIR/brokkr-health.service"'
 check "renderer rewrites monitor runtime home and independent deploy target" 'grep -Fqx "WorkingDirectory=/srv/brokkr" "$OUT_DIR/brokkr-systemd-failure-sweep.service" && grep -Fqx "EnvironmentFile=-/home/operator/.config/brokkr/env" "$OUT_DIR/brokkr-systemd-failure-sweep.service" && grep -Fqx "ExecStart=/srv/brokkr/scripts/systemd-failure-monitor.sh --sweep" "$OUT_DIR/brokkr-systemd-failure-sweep.service"'
 check "renderer rewrites the control-node registry path" 'grep -Fqx "Environment=REGISTRY_PATH=/srv/grimnir/services.json" "$OUT_DIR/brokkr-maintenance-os.service" && grep -Fqx "Environment=REGISTRY_PATH=/srv/grimnir/services.json" "$OUT_DIR/brokkr-maintenance-deps.service"'
+check "renderer rewrites DEPLOY_USER on brokkr-maintenance-os" 'grep -Fqx "Environment=DEPLOY_USER=operator" "$OUT_DIR/brokkr-maintenance-os.service"'
 check "renderer preserves OnFailure wiring and mode" 'grep -Fqx "OnFailure=brokkr-systemd-failure@%n.service" "$OUT_DIR/brokkr-maintenance-os.service" && [[ "$(file_mode "$OUT_DIR/brokkr-systemd-failure-sweep.service")" == 644 ]]'
 
 # shellcheck disable=SC2034 # assertion consumes OUT through eval.
