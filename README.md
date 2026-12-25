@@ -48,7 +48,9 @@ required to run or understand Brokkr.
 
 | Path | Purpose |
 |---|---|
-| `apt/` | Security-only unattended-upgrade policy examples |
+| `apt/` | ADR-009 unattended-upgrade policy (security baseline + approved regular-update drop-ins) |
+| `scripts/guarded-reboot.sh`, `scripts/deploy-guarded-reboot.sh` | Guarded nightly reboot and Raspberry Pi EEPROM staging ([ADR-009](docs/guarded-reboot.md)) |
+| `scripts/agent-cli-update.sh`, `scripts/brew-update.sh` | Unattended coding-agent CLI updates ([agent-cli-update](docs/agent-cli-update.md)) and macOS Homebrew formula maintenance ([brew-update](docs/brew-update.md)) |
 | `disk/`, `timemachine/`, `samba/` | Storage, capacity, Time Machine, and share checks; [NAS share retirement](docs/nas-samba-retirement.md) |
 | `scripts/offsite-photos-backup.sh` | Fail-closed `rclone crypt` backup with deletion gates |
 | `scripts/archive-offsite.sh` | Append-only `rclone crypt` push of an immutable archive and its [monthly copy/integrity/restore verification](docs/archive-offsite.md) |
@@ -71,6 +73,21 @@ required to run or understand Brokkr.
 | `scripts/relocation-planner.mjs` | Deterministic, no-mutation preflight plan from pinned intent, workload, inventory, detail, and location evidence |
 | `docs/`, `runbooks/` | Backup evidence, recovery, and operations guidance |
 | `scripts/test/` | Hermetic shell regression suite |
+
+## Active host-update stack vs. disarmed ADR-008/W2 scaffolding
+
+This repository contains two distinct maintenance layers:
+
+- **Active production stack (Grimnir ADR-009):** deterministic OS and CLI maintenance that
+  actually runs on fleet hosts — `apt/` + `scripts/setup-host-patching.sh` (unattended-upgrades),
+  `scripts/guarded-reboot.sh` (guarded nightly reboots and Pi EEPROM staging),
+  `scripts/agent-cli-update.sh` (coding-agent CLIs), `scripts/brew-update.sh` (macOS Homebrew
+  formulae), and `scripts/maintenance-report.sh` (daily OS/firmware/guarded-reboot visibility).
+- **Disarmed / library-only scaffolding (ADR-008 / W2):** `scripts/maintenance-plan.mjs`,
+  `scripts/maintenance-controller.mjs`, `scripts/debian-maintenance-*.mjs`, and
+  `scripts/install-debian-maintenance-canary.sh`. These implement the fail-closed autonomy
+  contracts and hermetic fault-injection dossiers; they are intentionally **disarmed and never
+  deployed** to keep live hosts updated.
 
 ## Quick start
 

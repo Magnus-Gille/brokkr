@@ -10,9 +10,10 @@
 //   * Raspberry Pi archive   - carries the Pi kernel, firmware and rpi-eeprom; it is
 //                              not part of the Debian-Security origin.
 //   * gh                     - the GitHub CLI repository (stable channel).
+//   * Tailscale              - network-exposed daemon; its Debian repository uses the
+//                              release codename as channel (BROKKR-191).
 // Every repository is matched by exact origin, label and codename / channel; a
-// channel that is not listed here is never admitted. Debian-family hosts have no
-// Tailscale apt repository, so none is listed. A pattern that matches no
+// channel that is not listed here is never admitted. A pattern that matches no
 // configured repository is a no-op, so one file serves every approved Debian-family
 // host whatever subset of these repositories it has.
 // Reboots are never done here; see the guarded-reboot job and 50unattended-upgrades.
@@ -21,4 +22,5 @@ Unattended-Upgrade::Origins-Pattern {
         "origin=Debian,codename=${distro_codename}-updates,label=Debian";
         "origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation";
         "origin=gh,label=gh,codename=stable";
+        "origin=Tailscale,label=Tailscale,codename=${distro_codename}";
 };

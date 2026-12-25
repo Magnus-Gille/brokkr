@@ -626,5 +626,76 @@ jset other-host full volatile no 1G 246.4M $((3 * DAY)); printf 'JOURNAL_PENDING
 run_os
 check "journal: a pending restart without a persistent directory stays volatile" status_has "journal=volatile"
 
+# BROKKR-190: IP-addressed nodes must use their registry node name as the Munin/display key
+# (never truncating "198.51.100.10" and "198.51.100.20" to "198"), and may fall back to ssh_alias.
+cat >"$TMP/services-ip.json" <<'JSON'
+{
+  "components":[{"name":"fixture","repo":"fixture","host":"other-host","deploy":true,"scan":false}],
+  "nodes":[
+    {"name":"alpha-node","hostname":"198.51.100.10","ssh_alias":"alpha-ssh","role":"inference","status":"active"},
+    {"name":"beta-node","hostname":"198.51.100.20","ssh_alias":"beta-ssh","role":"inference","status":"active"}
+  ]
+}
+JSON
+set_probe other-host
+clear_probe 198.51.100.10
+set_probe alpha-ssh
+clear_probe 198.51.100.20
+clear_probe beta-ssh
+env \
+  PATH="$TMP/mbin:$PATH" \
+  MOCK_MUNIN_CALLS="$TMP/calls.jsonl" \
+  MOCK_MUNIN_ARGV="$TMP/curl.argv" \
+  MOCK_MUNIN_STDIN="$TMP/curl.stdin" \
+  MOCK_PROBE_OUT="$TMP/probe-out" \
+  MUNIN_TOKEN="fixture-token" \
+  REGISTRY_PATH="$TMP/services-ip.json" \
+  REGISTRY_NO_GIT=1 \
+  REPOS_DIR="$TMP/repos" \
+  RATATOSKR_ENV="$TMP/none.env" NOTIFY_ENV="$TMP/none.env" \
+  BROKKR_ALERT_UNREACHABLE_NODES="beta-node" \
+  bash "$ROOT/scripts/maintenance-report.sh" os --dry-run >"$TMP/os.out" 2>&1
+check "IP-addressed node falls back to ssh_alias and uses registry name (not first octet)" \
+  out_has "  alpha-node: security_pending=0"
+check "IP-addressed unreachable node uses registry name and never truncates to first octet" \
+  out_has "  beta-node: UNREACHABLE"
+check "IP-addressed nodes never emit a truncated first-octet key (198)" \
+  not out_has "  198:"
+check "BROKKR_ALERT_UNREACHABLE_NODES alerts IP-addressed node by registry name" \
+  out_has "beta-node unreachable for OS maintenance check"
+
+# BROKKR-190 review fix: BROKKR_ALERT_UNREACHABLE_NODES must also match by ssh_alias and never
+# accept a truncated IP first octet ("198") as a known registry node ID.
+env \
+  PATH="$TMP/mbin:$PATH" \
+  MOCK_MUNIN_CALLS="$TMP/calls.jsonl" \
+  MOCK_MUNIN_ARGV="$TMP/curl.argv" \
+  MOCK_MUNIN_STDIN="$TMP/curl.stdin" \
+  MOCK_PROBE_OUT="$TMP/probe-out" \
+  MUNIN_TOKEN="fixture-token" \
+  REGISTRY_PATH="$TMP/services-ip.json" \
+  REGISTRY_NO_GIT=1 \
+  REPOS_DIR="$TMP/repos" \
+  RATATOSKR_ENV="$TMP/none.env" NOTIFY_ENV="$TMP/none.env" \
+  BROKKR_ALERT_UNREACHABLE_NODES="beta-ssh" \
+  bash "$ROOT/scripts/maintenance-report.sh" os --dry-run >"$TMP/os.out" 2>&1
+check "BROKKR_ALERT_UNREACHABLE_NODES alerts IP-addressed node when listed by ssh_alias" \
+  out_has "beta-node unreachable for OS maintenance check"
+env \
+  PATH="$TMP/mbin:$PATH" \
+  MOCK_MUNIN_CALLS="$TMP/calls.jsonl" \
+  MOCK_MUNIN_ARGV="$TMP/curl.argv" \
+  MOCK_MUNIN_STDIN="$TMP/curl.stdin" \
+  MOCK_PROBE_OUT="$TMP/probe-out" \
+  MUNIN_TOKEN="fixture-token" \
+  REGISTRY_PATH="$TMP/services-ip.json" \
+  REGISTRY_NO_GIT=1 \
+  REPOS_DIR="$TMP/repos" \
+  RATATOSKR_ENV="$TMP/none.env" NOTIFY_ENV="$TMP/none.env" \
+  BROKKR_ALERT_UNREACHABLE_NODES="198" \
+  bash "$ROOT/scripts/maintenance-report.sh" os --dry-run >"$TMP/os.out" 2>&1
+check "BROKKR_ALERT_UNREACHABLE_NODES flags truncated IP first octet as unmatched" \
+  out_has "BROKKR_ALERT_UNREACHABLE_NODES lists '198', which matches no active registry node"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

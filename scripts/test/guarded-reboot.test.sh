@@ -18,7 +18,7 @@ if ! { python3 -I -c "import json" >/dev/null 2>&1 || node -e 0 >/dev/null 2>&1;
 fi
 # shellcheck source=scripts/test/lib/fixture-cleanup.sh
 source "$HERE/lib/fixture-cleanup.sh"
-TMP="$(fixture_cleanup_alloc)"
+TMP="$(fixture_cleanup_alloc)" || exit 1
 trap 'fixture_cleanup_on_exit "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd -P)"
 
@@ -85,6 +85,7 @@ case "${1:-}" in
       case "$3" in
         ActiveState) cat "$MOCK_SD/$unit.state" 2>/dev/null || echo inactive ;;
         ControlGroup) cat "$MOCK_SD/$unit.cg" 2>/dev/null || true ;;
+        MainPID) cat "$MOCK_SD/$unit.mainpid" 2>/dev/null || echo 0 ;;
         *) exit 2 ;;
       esac
       exit 0
@@ -225,7 +226,10 @@ cat >"$BIN/pgrep" <<'FAKE'
 printf 'pgrep %s\n' "$*" >>"$MOCK_CALLS"
 [ ! -e "$MOCK_DIR/pgrep.fail" ] || exit 2
 [ "${1:-}" = -x ] || { echo "pgrep $*" >>"$MOCK_DIR/unexpected"; exit 2; }
-if grep -Fxq -- "$2" "$MOCK_DIR/pnames" 2>/dev/null; then echo 4242; exit 0; fi
+if grep -Fxq -- "$2" "$MOCK_DIR/pnames" 2>/dev/null; then
+  if [ -f "$MOCK_DIR/pids.$2" ]; then cat "$MOCK_DIR/pids.$2"; else echo 4242; fi
+  exit 0
+fi
 exit 1
 FAKE
 chmod 755 "$BIN/pgrep"
@@ -577,6 +581,38 @@ reset; trigger_rr; lookup_fail; run check
 check "apt-busy: a process lookup that errors fails closed" 'deferred_by apt-busy'
 reset; trigger_rr; run check
 check "apt-busy: no package activity does not defer" 'not_deferred'
+# BROKKR-189: unattended-upgrades.service runs unattended-upgrade-shutdown --wait-for-signal
+# permanently from boot; Linux truncates its comm to "unattended-upgr". When that MainPID is the
+# only unattended-upgr process, apt-busy must NOT defer; any additional PID (or inactive service /
+# unknown MainPID) must still defer fail-closed.
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; echo 1239 >"$MOCK/pids.unattended-upgr"
+echo active >"$SD/unattended-upgrades.service.active"; echo 1239 >"$SD/unattended-upgrades.service.mainpid"
+run check
+check "apt-busy: idle unattended-upgrades.service MainPID alone does not defer" 'not_deferred'
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; printf '1239\n5678\n' >"$MOCK/pids.unattended-upgr"
+echo active >"$SD/unattended-upgrades.service.active"; echo 1239 >"$SD/unattended-upgrades.service.mainpid"
+run check
+check "apt-busy: a second unattended-upgr PID beside the shutdown listener still defers" 'deferred_by apt-busy && audit_has "unattended-upgr running"'
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; echo 1239 >"$MOCK/pids.unattended-upgr"
+echo inactive >"$SD/unattended-upgrades.service.active"; echo 1239 >"$SD/unattended-upgrades.service.mainpid"
+run check
+check "apt-busy: unattended-upgr defers when unattended-upgrades.service is not active" 'deferred_by apt-busy'
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; echo 1239 >"$MOCK/pids.unattended-upgr"
+echo active >"$SD/unattended-upgrades.service.active"; echo 0 >"$SD/unattended-upgrades.service.mainpid"
+run check
+check "apt-busy: unattended-upgr defers when unattended-upgrades.service MainPID is 0" 'deferred_by apt-busy'
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; : >"$MOCK/pids.unattended-upgr"
+echo active >"$SD/unattended-upgrades.service.active"; echo 1239 >"$SD/unattended-upgrades.service.mainpid"
+run check
+check "apt-busy: unattended-upgr defers fail-closed when pgrep exits 0 with empty output" 'deferred_by apt-busy'
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; echo 5678 >"$MOCK/pids.unattended-upgr"
+echo active >"$SD/unattended-upgrades.service.active"; echo 1239 >"$SD/unattended-upgrades.service.mainpid"
+run check
+check "apt-busy: a single unattended-upgr PID different from MainPID still defers" 'deferred_by apt-busy'
+reset; trigger_rr; echo unattended-upgr >"$MOCK/pnames"; echo 1239 >"$MOCK/pids.unattended-upgr"
+echo active >"$SD/unattended-upgrades.service.active"; : >"$SD/systemctl-fail"
+run check
+check "apt-busy: unattended-upgr defers fail-closed when systemctl show fails" 'deferred_by apt-busy'
 check "apt-busy: only process names are looked up, never argv" '! grep -E "^pgrep" "$CALLS" | grep -Ev "^pgrep -x (dpkg|apt|apt-get|unattended-upgr)$"'
 
 # peers: TCP port 22 within 5 seconds, bash /dev/tcp under timeout

@@ -287,7 +287,8 @@ patterns() { grep -v '^[[:space:]]*//' "$ROOT/apt/$1" | grep -o '"origin=[^"]*"'
 EXPECT_DEBIAN='"origin=Debian,codename=${distro_codename},label=Debian"
 "origin=Debian,codename=${distro_codename}-updates,label=Debian"
 "origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation"
-"origin=gh,label=gh,codename=stable"'
+"origin=gh,label=gh,codename=stable"
+"origin=Tailscale,label=Tailscale,codename=${distro_codename}"'
 EXPECT_UBUNTU='"origin=Ubuntu,archive=${distro_codename}-updates,label=Ubuntu"
 "origin=Tailscale,label=Tailscale,codename=${distro_codename}"'
 check "52brokkr-debian-updates admits exactly the enumerated Debian-family channels" '[[ "$(patterns 52brokkr-debian-updates)" == "$EXPECT_DEBIAN" ]]'
@@ -296,7 +297,7 @@ check "51brokkr-claude-code admits exactly the Claude Code stable channel" \
   '[[ "$(patterns 51brokkr-claude-code)" == "\"origin=Anthropic,label=Anthropic,codename=stable\"" ]]'
 check "every non-distribution origin pattern pins a codename or channel" \
   '! { patterns 51brokkr-claude-code; patterns 52brokkr-debian-updates; patterns 52brokkr-ubuntu-updates; } | grep -vE "^\"origin=(Debian|Ubuntu|Raspberry Pi Foundation)," | grep -v "codename=" | grep -q .'
-check "no Tailscale pattern for Debian-family hosts" '[[ "$(patterns 52brokkr-debian-updates)" != *Tailscale* ]]'
+check "Debian-family hosts admit Tailscale pinned to their release codename" '[[ "$(patterns 52brokkr-debian-updates)" == *"\"origin=Tailscale,label=Tailscale,codename=\${distro_codename}\""* ]]'
 check "no -backports or -proposed pattern in the regular-update drop-ins" \
   '! { patterns 52brokkr-debian-updates; patterns 52brokkr-ubuntu-updates; } | grep -Eq "backports|proposed"'
 check "the security baseline keeps Automatic-Reboot false and lists only Debian-Security" \

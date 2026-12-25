@@ -8,6 +8,7 @@ lives — run under **launchd** instead. This dir holds those, version-controlle
 |-------|--------------|----------|
 | `io.grimnir.brokkr.offsite-photos.plist` | Encrypted offsite backup of the Photos originals to the cloud crypt remote (`scripts/offsite-photos-backup.sh`). See `../docs/offsite-photos-backup.md`. | Daily 04:15 local |
 | `io.grimnir.brokkr.agent-cli-update.plist` | Keeps the claude, codex, pi and opencode CLIs at their latest release, each through its own install method (`scripts/agent-cli-update.sh`). Installed with `install-agent-cli-update.sh`. See `../docs/agent-cli-update.md`. | 04:17, 10:17, 16:17, 22:17 local |
+| `io.grimnir.brokkr.brew-update.plist` | Weekly Homebrew maintenance: auto-upgrades formulae and reports outdated casks (`scripts/brew-update.sh`). Installed with `install-brew-update.sh`. See `../docs/brew-update.md`. | Sunday 11:00 local |
 
 ## Why LaunchAgent, not LaunchDaemon
 
