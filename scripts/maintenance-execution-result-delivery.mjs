@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { validateMaintenanceExecutionResult } from
   "./maintenance-execution-result.mjs";
 
@@ -237,7 +237,16 @@ async function deliver(resultBytes, result, transport) {
   fail("delivery_transport_failure");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+const isEntrypoint = (() => {
+  if (!process.argv[1] || process.argv[1] === "-") return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isEntrypoint) {
   try {
     if (process.argv.length !== 2) fail("arguments_forbidden");
     const resultBytes = await readBoundedStdin();

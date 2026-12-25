@@ -518,5 +518,17 @@ assert.equal(credentialModeAllowed(st(0, 0, 0o640), owners), false);
 assert.equal(credentialModeAllowed(st(1000, 1000, 0o600), owners), true);
 assert.equal(credentialModeAllowed(st(1000, 1000, 0o400), owners), true);
 assert.equal(credentialModeAllowed(st(4242, 0, 0o400), owners), false);
+assert.equal(credentialModeAllowed(st(0, 0, 0o440), new Set([1000])), false);
 NODE
 printf 'ok - credential mode predicate allows 0440 only for root:root (BROKKR-177)\n'
+
+ln -s "$ROOT/scripts/maintenance-execution-result-delivery.mjs" "$TMP/delivery-symlink.mjs"
+env \
+  CREDENTIALS_DIRECTORY="$TMP/delivery-credentials" \
+  BROKKR_ADAPTER_REVISION="$DELIVERY_REVISION" \
+  BROKKR_ADAPTER_DIGEST="$DELIVERY_DIGEST" \
+  node "$TMP/delivery-symlink.mjs" \
+  <"$ROOT/tests/fixtures/maintenance-execution-result/clean.json" \
+  >"$TMP/delivery-symlink.json"
+node -e 'const x=JSON.parse(require("node:fs").readFileSync(process.argv[1])); if(x.delivered!==false||x.reason!=="delivery_disabled")process.exit(1)' "$TMP/delivery-symlink.json"
+printf 'ok - delivery adapter executes when invoked through a symlink\n'
