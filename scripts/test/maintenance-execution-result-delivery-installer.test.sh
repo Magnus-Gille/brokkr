@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Deterministic fixture modes across caller umasks (e.g. 0002 on managed agent accounts);
+# negative permission tests apply explicit unsafe modes with chmod.
+umask 0022
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP="$(mktemp -d)"

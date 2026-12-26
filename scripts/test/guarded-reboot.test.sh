@@ -215,6 +215,7 @@ notify_telegram_confirmed() {
 notify_telegram() { notify_telegram_confirmed "$@" || true; return 0; }
 FAKE
 printf 'notify_telegram() { return 0; }\n' >"$TMP/notify-old.sh"
+chmod 644 "$TMP/notify-stub.sh" "$TMP/notify-old.sh"
 chmod 755 "$BIN/"*
 # The rpi-eeprom-update stub is only on PATH for tests that call with_eeprom (a Pi host); without it
 # the host has no bootloader EEPROM and the script skips every EEPROM step.

@@ -199,8 +199,21 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 skip() { printf '  SKIP  %s\n' "$1"; }
 # The updater runs with a minimal PATH (stubs first), the fake HOME, and stdin carrying a
 # sentinel that no child may read: every update command must be started with stdin closed.
+# Isolated system tool directory excluding agent CLIs and package managers so host installs
+# (e.g. /usr/bin/claude on managed agent accounts) never leak into absent-CLI test cases.
+SYSBIN="$TMP/sysbin"
+mkdir -p "$SYSBIN"
+for _sysdir in /usr/bin /bin; do
+  [ -d "$_sysdir" ] || continue
+  for _tool in "$_sysdir"/*; do
+    [ -e "$_tool" ] && [ -x "$_tool" ] && [ ! -d "$_tool" ] || continue
+    _name="${_tool##*/}"
+    case "$_name" in claude|codex|pi|opencode|npm|node|brew) continue ;; esac
+    [ -e "$SYSBIN/$_name" ] || ln -s "$_tool" "$SYSBIN/$_name"
+  done
+done
 run() {
-  OUT="$(HOME="${RUN_HOME:-$HOME_DIR}" PATH="${PATH_ONLY:-${PATH_PRE:+$PATH_PRE:}$BIN:$HOME_DIR/.local/bin:$HOME_DIR/.opencode/bin:$TOOLBIN:/usr/bin:/bin}" \
+  OUT="$(HOME="${RUN_HOME:-$HOME_DIR}" PATH="${PATH_ONLY:-${PATH_PRE:+$PATH_PRE:}$BIN:$HOME_DIR/.local/bin:$HOME_DIR/.opencode/bin:$TOOLBIN:$SYSBIN}" \
     "$BASH_BIN" "$SCRIPT" "$@" <"$STDIN_FILE" 2>&1)"
   RC=$?
 }
