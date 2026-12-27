@@ -289,6 +289,81 @@ runs as the agent and is subject to the same rules; use it to reach an agent's d
 - The repository tests use stubs and never exercise a live kernel, sshd or systemd, so
   run the verification below after every apply.
 
+## Operator context and handoff
+
+The account is isolated on purpose. An agent session that runs under it, including a
+remote Claude Code or Codex session on the host, cannot do operator-only work. This is
+the boundary working, not a fault, and nothing in this section moves any privilege.
+
+### What needs the operator context
+
+Anything that needs the operator's files, a local service on the host, a private network
+destination, or `sudo`: applying or reverting provisioning, reloading `sshd` or nftables,
+reading service state through the operator's credentials, deployments, and reaching
+services that the egress rules reject. Provisioning itself is run by the operator without
+`sudo` (it escalates per command) and requires the source binding.
+
+### Where a command actually runs
+
+A UI on the operator's laptop connected to a remote agent still executes commands in the
+remote agent environment. Neither a host status page nor the UI's look tells you where a
+tool call runs. Check from inside the session, without printing identifiers you do not
+need:
+
+```bash
+id -un          # the account the command runs as (the agent account, not the operator)
+id -nG          # an agent session shows only the account's own group
+```
+
+If `id -nG` shows only the account's own group, the command is running in the isolated
+agent context. Treat the laptop as a separate context that must be reached separately.
+
+### Choosing the operator route
+
+The simplest candidate is an operator workstation with SSH access that is already
+configured, using the operator's own account and keys. Before relying on that route, check
+three things from that workstation, and record the result once an operator has verified it:
+
+1. Command execution really happens there: run `id -un` over the route and compare it with
+   the operator account's name, and check the route's host with the operator's own notes.
+2. The same harness and the tools the action needs are installed and on the path.
+3. The operator account already has the privilege the action needs (for example that
+   `sudo -n true` succeeds, or that the account is allowed to run the specific command).
+   If it does not, the answer is an owner-approved change to the operator account through
+   the normal process, never widening the agent account.
+
+### Reporting state: pending, denied, unavailable
+
+When an agent hands work to the operator, report one of these states per
+operation, or `unresolved` when the evidence below is missing, with evidence for it:
+
+| State | Meaning | Evidence that supports it |
+|---|---|---|
+| `pending` | Not yet attempted in the operator context | A written handoff: the command, the context it must run in, the expected result. No claim of execution. |
+| `denied by isolation` | The agent context is not permitted to do it | A policy fact, for example the egress rules reject that destination class, the account lacks the group or sudo, or the file belongs to the operator |
+| `service unavailable` | The operation was allowed but the target service did not answer | A positive indication that the service is down or not listening, from the context that is entitled to look |
+
+A refused TCP connection before any authentication is only a transport observation. On
+its own it is not a credential diagnosis, and it does not show that an operator action ran
+or failed. It also does not distinguish `denied by isolation` from `service unavailable`:
+from the agent account both can look the same, because the egress policy rejects local
+destinations other than the allowlisted loopback ports. Keep it as `unresolved` until policy or state evidence from the operator
+context says which one applies, and say which evidence is missing. Do not say an operator
+command succeeded unless its result was observed in the operator context (its own output
+or an independent read-back). A handoff note is not that evidence.
+
+Keep these reports free of account identifiers, private addresses and topology,
+credentials and transient host-status details.
+
+### What this section does not change
+
+The account stays unprivileged. Egress blocks, host and service isolation, source-SHA
+binding, rollback and the operator's release gates are unchanged. The read-only
+verification commands below stay read-only and make no production change. A script change
+to emit these states in preflight output, and automated regression coverage that private
+networks, sudo membership and operator files stay denied, are not part of this
+documentation change.
+
 ## Usage
 
 ```bash
