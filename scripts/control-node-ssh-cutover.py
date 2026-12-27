@@ -8,7 +8,15 @@ particular `ssh -G` evaluates the workstation's client configuration exactly as 
 would, including any `Match exec` commands in it, so review that configuration first.
 
 Roles:
-  operator  run on the operator workstation before/after the cutover
+  operator  run on the operator workstation before/after the cutover. The expected host-key
+            fingerprint can be of any key type (Ed25519, ECDSA P-384, ...). Once hosts carry
+            SSH host certificates (runbooks/ssh-host-ca.md), known_hosts holds a
+            `@cert-authority` line instead of the host key: add --expected-ca-fingerprint
+            SHA256:... to accept that CA line (a matching `@revoked` entry still blocks).
+            Without the option, CA lines are ignored. The check only shows that known_hosts
+            trusts that CA for the name: it does not see the host's certificate, principal or
+            expiry, and it does not read a RevokedHostKeys list. Prove those with the
+            cert-only login in runbooks/ssh-host-ca.md.
   host      run on the control node (as root, for `sshd -T` and other users' keys)
 
 The host role evaluates sshd for the real connection context, so `Match` blocks apply:
@@ -170,6 +178,10 @@ def build_parser() -> QuietParser:
     operator.add_argument("--target-dns-name", required=True)
     operator.add_argument("--ssh-host", required=True)
     operator.add_argument("--expected-host-key-fingerprint", required=True)
+    # Optional: once host keys are certified (runbooks/ssh-host-ca.md), known_hosts holds a
+    # `@cert-authority` line instead of the host's own key. This names the CA key whose line
+    # then satisfies the known_hosts check. Without it, CA lines are ignored as before.
+    operator.add_argument("--expected-ca-fingerprint")
 
     host = roles.add_parser("host", add_help=False, allow_abbrev=False)
     host.add_argument("--phase", required=True, choices=PHASES)
@@ -339,22 +351,24 @@ def advertised_fingerprints(keys: list[str]) -> set[str]:
     return fingerprints
 
 
-def parse_found_entries(text: str) -> tuple[list[str], list[str]]:
-    """Fingerprints of plain and @revoked entries in `ssh-keygen -F` output."""
+def parse_found_entries(text: str) -> tuple[list[str], list[str], list[str]]:
+    """Fingerprints of plain, @revoked and @cert-authority entries in `ssh-keygen -F` output."""
     plain: list[str] = []
     revoked: list[str] = []
+    authorities: list[str] = []
     for line in text.splitlines():
         fields = line.split()
         if not fields or fields[0].startswith("#"):
             continue
         marker = fields.pop(0) if fields[0].startswith("@") else None
-        if marker == "@cert-authority":
-            continue
-        if marker not in (None, "@revoked") or len(fields) < 3:
+        if marker not in (None, "@revoked", "@cert-authority") or len(fields) < 3:
             raise ValueError("unrecognised known_hosts entry")
         fingerprint = key_fingerprint(fields[2])
-        (revoked if marker else plain).append(fingerprint)
-    return plain, revoked
+        if marker == "@cert-authority":
+            authorities.append(fingerprint)
+        else:
+            (revoked if marker else plain).append(fingerprint)
+    return plain, revoked, authorities
 
 
 def known_hosts_paths(config: dict[str, list[str]]) -> list[str]:
@@ -369,9 +383,10 @@ def known_hosts_paths(config: dict[str, list[str]]) -> list[str]:
     return paths
 
 
-def lookup_known_hosts(name: str, paths: list[str], timeout: int) -> tuple[list[str], list[str]]:
+def lookup_known_hosts(name: str, paths: list[str], timeout: int) -> tuple[list[str], list[str], list[str]]:
     plain: list[str] = []
     revoked: list[str] = []
+    authorities: list[str] = []
     for path in paths:
         if not os.path.isfile(path):
             continue
@@ -381,12 +396,13 @@ def lookup_known_hosts(name: str, paths: list[str], timeout: int) -> tuple[list[
         if result.returncode != 0:
             raise Abort("known_hosts_lookup_failed")
         try:
-            found_plain, found_revoked = parse_found_entries(result.stdout)
+            found_plain, found_revoked, found_authorities = parse_found_entries(result.stdout)
         except (ValueError, binascii.Error):
             raise Abort("known_hosts_lookup_failed") from None
         plain.extend(found_plain)
         revoked.extend(found_revoked)
-    return plain, revoked
+        authorities.extend(found_authorities)
+    return plain, revoked, authorities
 
 
 def run_operator(args: argparse.Namespace, timeout: int) -> Report:
@@ -397,9 +413,11 @@ def run_operator(args: argparse.Namespace, timeout: int) -> Report:
         or SSH_ALIAS.fullmatch(args.ssh_host) is None
         or args.ssh_host.startswith("-")
         or FINGERPRINT.fullmatch(args.expected_host_key_fingerprint) is None
+        or (args.expected_ca_fingerprint is not None and FINGERPRINT.fullmatch(args.expected_ca_fingerprint) is None)
     ):
         raise Abort("invalid_arguments")
     expected = args.expected_host_key_fingerprint
+    expected_ca = args.expected_ca_fingerprint
 
     status = load_tailscale_status(timeout)
     if not report.check("tailscale_running", status.get("BackendState") == "Running", "tailscale_not_running"):
@@ -478,13 +496,19 @@ def run_operator(args: argparse.Namespace, timeout: int) -> Report:
             raise Abort("ssh_config_unavailable")
         if alias != "none":
             lookup_name = first_value(config, "hostkeyalias") or alias
-    plain, revoked = lookup_known_hosts(lookup_name, known_hosts_paths(config), timeout)
+    plain, revoked, authorities = lookup_known_hosts(lookup_name, known_hosts_paths(config), timeout)
     report.counts["known_hosts_entries"] = len(plain)
+    ca_trusted = expected_ca is not None and expected_ca in authorities and expected_ca not in revoked
+    ca_revoked = expected_ca is not None and expected_ca in revoked
     is_revoked = expected in revoked
-    has_expected = expected in plain and not is_revoked
+    has_expected = (expected in plain and not is_revoked) or (ca_trusted and not is_revoked)
     report.checks["known_hosts_has_expected_key"] = has_expected
+    if expected_ca is not None:
+        report.checks["known_hosts_trusts_expected_ca"] = ca_trusted
     if is_revoked:
         report.reasons.add("expected_host_key_revoked")
+    elif ca_revoked:
+        report.reasons.add("expected_ca_revoked")
     elif not has_expected:
         report.reasons.add("known_hosts_missing_expected_key")
 

@@ -153,13 +153,20 @@ BLOB="$(awk '{print $2}' "$TMP/hostkey.pub")"
 OBLOB="$(awk '{print $2}' "$TMP/otherkey.pub")"
 FP="$(ssh-keygen -lf "$TMP/hostkey.pub" | awk '{print $2}')"
 OFP="$(ssh-keygen -lf "$TMP/otherkey.pub" | awk '{print $2}')"
+# A P-384 host key and a P-384 CA key, as in runbooks/ssh-host-ca.md.
+ssh-keygen -q -t ecdsa -b 384 -N '' -C fixture -f "$TMP/p384host"
+ssh-keygen -q -t ecdsa -b 384 -N '' -C fixture -f "$TMP/p384ca"
+PBLOB="$(awk '{print $2}' "$TMP/p384host.pub")"
+CABLOB="$(awk '{print $2}' "$TMP/p384ca.pub")"
+PFP="$(ssh-keygen -lf "$TMP/p384host.pub" | awk '{print $2}')"
+CAFP="$(ssh-keygen -lf "$TMP/p384ca.pub" | awk '{print $2}')"
 USERNAME="$(id -un)"
 # Documentation-range operator workstation addresses for the host role's --client-address.
 CLIENT4='198.51.100.7'
 CLIENT6='2001:db8::7'
 
 # Substrings that must never appear in tool output.
-LEAK=(ctl1 example 192.0.2 198.51.100 2001:db8 "$CLIENT4" "$CLIENT6" "$FP" "${FP#SHA256:}" "$OFP" "${OFP#SHA256:}"
+LEAK=(ctl1 example 192.0.2 198.51.100 2001:db8 "$CLIENT4" "$CLIENT6" "$FP" "${FP#SHA256:}" "$OFP" "${OFP#SHA256:}" "$PFP" "${PFP#SHA256:}" "$CAFP" "${CAFP#SHA256:}" "$PBLOB" "$CABLOB"
   "$BLOB" "$OBLOB" "$TMP" keyalias nosuchuser not-an-ip fe80 eth0)
 if [ -n "$KEYBASE" ]; then LEAK+=("$KEYBASE"); fi
 PRIMARY_GROUP="$(id -gn 2>/dev/null || true)"
@@ -289,6 +296,7 @@ reset_operator() {
   TARGET_ARG='ctl1.example.ts.net'
   ALIAS_ARG='ctl1-alias'
   FP_ARG="$FP"
+  CA_ARG=''
   TOOL_PATH="$TMP/path-all"
   rm -f "$TMP/known_hosts" "$TMP/known_hosts2" "$TMP/global_known_hosts" "$TMP/known_hosts.old"
   write_known_hosts "$BLOB"
@@ -298,7 +306,8 @@ reset_operator() {
 # run_op_keep PHASE: run with the current MOCK_TAILSCALE_JSON and ssh -G fixture.
 run_op_keep() {
   run_raw operator "$1" operator --phase "$1" --target-dns-name "$TARGET_ARG" \
-    --ssh-host "$ALIAS_ARG" --expected-host-key-fingerprint "$FP_ARG"
+    --ssh-host "$ALIAS_ARG" --expected-host-key-fingerprint "$FP_ARG" \
+    ${CA_ARG:+--expected-ca-fingerprint "$CA_ARG"}
 }
 
 # run_op PHASE: rebuild both fixtures from the current variables, then run.
@@ -436,6 +445,34 @@ printf '%s\n' "@cert-authority *.example.ts.net ssh-ed25519 $BLOB" >"$TMP/known_
 run_op before
 expect "operator: cert-authority entries are ignored" 2 blocked known_hosts_missing_expected_key "" \
   'd["counts"]["known_hosts_entries"]==0'
+
+# Certified host keys: known_hosts holds a CA line, not the host key (runbooks/ssh-host-ca.md).
+reset_operator; CA_ARG="$CAFP"; FP_ARG="$PFP"
+T_KEYS="[\"ecdsa-sha2-nistp384 $PBLOB fixture\"]"
+printf '%s\n' "@cert-authority *.example.ts.net ecdsa-sha2-nistp384 $CABLOB" >"$TMP/known_hosts"
+run_op before
+expect "operator: P-384 host key trusted through the named CA line" 0 pass "" "" \
+  'd["checks"]["known_hosts_trusts_expected_ca"] is True and d["checks"]["known_hosts_has_expected_key"] is True and d["counts"]["known_hosts_entries"]==0'
+
+reset_operator; CA_ARG="$CAFP"
+printf '%s\n' "@cert-authority *.example.ts.net ssh-ed25519 $OBLOB" >"$TMP/known_hosts"
+run_op before
+expect "operator: a different CA line does not satisfy the CA check" 2 blocked known_hosts_missing_expected_key "" \
+  'd["checks"]["known_hosts_trusts_expected_ca"] is False'
+
+reset_operator; CA_ARG="$CAFP"
+printf '%s\n' "@cert-authority *.example.ts.net ecdsa-sha2-nistp384 $CABLOB" \
+  "@revoked *.example.ts.net ecdsa-sha2-nistp384 $CABLOB" >"$TMP/known_hosts"
+run_op before
+expect "operator: a revoked CA key is blocked" 2 blocked expected_ca_revoked "" \
+  'd["checks"]["known_hosts_trusts_expected_ca"] is False'
+
+reset_operator; CA_ARG="$CAFP"; write_known_hosts "$OBLOB"
+run_op before
+expect "operator: the CA option does not make a wrong plain key pass" 2 blocked known_hosts_missing_expected_key ""
+
+reset_operator; CA_ARG='not-a-fingerprint'; run_op before
+expect "operator: malformed CA fingerprint is an argument error" 1 error invalid_arguments ""
 
 reset_operator
 ssh-keygen -H -f "$TMP/known_hosts" >/dev/null 2>&1

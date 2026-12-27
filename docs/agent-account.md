@@ -355,14 +355,36 @@ or an independent read-back). A handoff note is not that evidence.
 Keep these reports free of account identifiers, private addresses and topology,
 credentials and transient host-status details.
 
+### Read-only report
+
+`scripts/agent-operator-context.sh` prints this vocabulary as one line of JSON. Run it inside
+the session you are describing; it reads no files, sends no credentials, and makes one plain
+TCP connect per `--probe HOST:PORT`. It prints only fixed codes, counts and booleans: never
+account names, addresses, ports or paths.
+
+```bash
+scripts/agent-operator-context.sh --probe 192.0.2.10:8080
+scripts/agent-operator-context.sh --probe 192.0.2.10:8080 --evidence policy-denial
+```
+
+`192.0.2.10` is a TEST-NET placeholder for the destination you are asking about. Without
+evidence, a refusal or timeout is reported as `unresolved`; the destination must be an IP literal (a name is `invalid`, because a DNS failure is
+not a refusal), and an unclassifiable failure is `error`, also `unresolved`. `--evidence policy-denial` (policy or
+state evidence from a context entitled to look says the destination class is rejected for this
+account) reports `denied_by_isolation`; `--evidence service-down` (that context saw the service
+is not listening) reports `service_unavailable`. A successful connect reports `connected` and is
+only a reachability fact, not an authentication check. The report also says whether the account
+is in a group that normally grants operator power (`sudo`, `admin`, `wheel`, `adm`, `docker`,
+`lxd`, `root`); that is a group check only and does not prove the egress or host isolation.
+
 ### What this section does not change
 
 The account stays unprivileged. Egress blocks, host and service isolation, source-SHA
-binding, rollback and the operator's release gates are unchanged. The read-only
-verification commands below stay read-only and make no production change. A script change
-to emit these states in preflight output, and automated regression coverage that private
-networks, sudo membership and operator files stay denied, are not part of this
-documentation change.
+binding, rollback and the operator's release gates are unchanged. The report and the
+verification commands below are read-only and make no production change. The provisioner's
+own tests already assert the private-range egress rejects, the single-group and no-subuid
+requirements for the account, and that every mutation goes through `sudo`; the report adds no
+new access.
 
 ## Usage
 

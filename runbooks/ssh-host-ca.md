@@ -28,29 +28,34 @@ use single quotes.
 M5 is out of scope for direct changes from this repository. M5 host changes belong to the
 `gille-inference` project: file an `INFER` ticket there and follow its runbooks.
 
-## Prerequisites and verify-first items
+## Prerequisites and verified behaviour
 
 Depends on the SSH key inventory and verification phase of BROKKR-182 and, per host, on
 the Tailscale-to-OpenSSH cutover ([control-node-openssh-cutover.md](control-node-openssh-cutover.md)).
 
-These behaviours are assumptions until confirmed against the **installed** OpenSSH
-versions on every client and host. Tick each one before the first production signing and
-record the result in the private ledger:
+These behaviours were checked on a throwaway CA, host key and loopback `sshd` with OpenSSH
+9.6p1 (no real host, key or network involved). The hosts in this estate run newer OpenSSH
+releases (10.x), so repeat the checks with the installed versions of every client and host
+before the first production signing, and record the result in the private ledger.
 
-- [ ] An empty principal list means "any host name": confirm with a throwaway cert, then
-      never issue one.
-- [ ] A client ignores an `@cert-authority` line whose key type it does not know, with no
-      error (matters for a later second CA of another type).
-- [ ] `CASignatureAlgorithms` and `HostKeyAlgorithms` accept `ecdsa-sha2-nistp384` on every
-      client, including macOS.
-- [ ] A missing or unreadable `RevokedHostKeys` file: fails closed or open? Test the path
-      and the failure mode with an empty list first.
-- [ ] `UpdateHostKeys` behaviour when the host authenticated by certificate (it may add a
-      plain line to the user's `known_hosts`).
-- [ ] The expiry failure mode in `ssh -v`: the client rejects the cert and retries with the
-      raw key. A remaining plain `known_hosts` line then masks the expiry.
-- [ ] Where options and the global `known_hosts` survive OS updates on macOS
-      (`/etc/ssh/ssh_config.d/` is preferred for options).
+| Item | Result on OpenSSH 9.6p1 |
+|---|---|
+| A certificate with no principals is valid for any host name | **Confirmed.** Never issue one; always pass `-n`. |
+| A wrong principal is refused | Confirmed (`name is not a listed principal`, then the client retries the plain key). |
+| A client skips an unknown-type `@cert-authority` line | Confirmed: `parse error in hostkeys file`, logged at debug level, the valid line still works. Recheck with a genuinely new key type before a PQ CA rotation. |
+| `CASignatureAlgorithms` and `HostKeyAlgorithms` accept `ecdsa-sha2-nistp384` | Confirmed. `CASignatureAlgorithms` takes the plain name; a list without it refuses the certificate. |
+| Missing or unreadable `RevokedHostKeys` file | **Fails closed**: the client refuses the host. A file that is not a KRL (`invalid format`) also refuses it. An empty KRL (`ssh-keygen -k -f krl -s ca.pub -z 1 /dev/null`) is accepted. |
+| Revoking a certificate by serial | Confirmed: `ssh-keygen -k -u ... -z 2 spec` with `serial: 1006` in the spec file blocks it, and `ssh-keygen -Q -f krl cert.pub` reports `REVOKED`. `-z` in `-k` mode is the KRL version, not a certificate serial. |
+| Expired or not-yet-valid certificate | Refused (`expired`, `not yet valid`). With a plain `known_hosts` line still present the client falls back to the raw key and **silently succeeds**, which masks the expiry; with cert-only pinning it fails closed. |
+| `UpdateHostKeys` after a certificate login | With only a CA line in the user's file, `known_hosts` was left unchanged (no plain line added). |
+| `ssh-keygen -R <name>` | Edits only the file given or the invoking user's `known_hosts`. |
+| An explicit `HostKey` replaces the default key set | Documented in `sshd_config(5)`; the example drop-in therefore also names the Ed25519 key. |
+
+Still to be checked on the real machines (cannot be done from this repository's tests):
+
+- [ ] The macOS client: `ssh_config.d` and the global `ssh_known_hosts` survive OS updates.
+- [ ] Every client implementation that connects (paramiko, libssh2, Go, `rsync`, deploy
+      scripts) accepts a certificate-only host: only OpenSSH was tested.
 - [ ] If a hardware token is used: P-384 signing over PKCS#11 with a test signature.
 
 Tailscale SSH hosts: `tailscaled` is the SSH server on tailnet port 22 and never reads
@@ -137,10 +142,11 @@ reminder). Principals are explicit names only: no wildcards, never empty.
 Record in the private ledger: date, host, principal, serial, expiry.
 
 **[host]** Copy `ssh_host_ecdsa384_key-cert.pub` back to `/etc/ssh/`, then add an sshd
-drop-in (example values):
+drop-in (the checked-in example is
+[`../network/sshd-host-certificate.example.conf`](../network/sshd-host-certificate.example.conf)):
 
 ```text
-# /etc/ssh/sshd_config.d/50-host-certificate.conf
+# /etc/ssh/sshd_config.d/50-brokkr-host-certificate.conf
 HostKey /etc/ssh/ssh_host_ed25519_key
 HostKey /etc/ssh/ssh_host_ecdsa384_key
 HostCertificate /etc/ssh/ssh_host_ecdsa384_key-cert.pub
@@ -230,7 +236,7 @@ repository (fingerprints are banned from this public repo) and deploy it to
 **Deploy it empty first**: a missing or unreadable `RevokedHostKeys` file makes the client
 refuse all hosts, so install the file, readable by every account, before adding the option.
 Test the path and the missing-file failure mode before
-relying on it (see the verify list).
+relying on it (see the verified-behaviour table).
 
 CA compromise: add an `@revoked` line for the CA key, remove its `@cert-authority` line,
 create a new CA and re-sign. The 13-month validity is only a backstop.
@@ -259,8 +265,21 @@ create a new CA and re-sign. The 13-month validity is only a backstop.
 `sudo sshd -t`, then `sudo systemctl reload ssh`. Clients that still hold the plain
 `known_hosts` line keep working, which is why those lines stay until every proof passes.
 
-## Out of scope here
+## Checks that ship with this runbook
 
-An example sshd drop-in with a `host-boundary-audit.py` check, the cutover-script update
-for non-Ed25519 host keys, the Heimdall expiry check, and user certificates are separate
-deliverables of BROKKR-183.
+- `scripts/host-boundary-audit.py --expect-host-certificate` adds the finding
+  `ssh_host_certificate_not_configured` when `sshd -T` shows no `HostCertificate`, and always
+  reports `host_certificate_count` (a number, never a path).
+- `scripts/control-node-ssh-cutover.py operator ... --expected-ca-fingerprint SHA256:...`
+  accepts a `@cert-authority` line in `known_hosts` in place of the host's own key
+  ([cutover runbook](control-node-openssh-cutover.md)). A matching `@revoked` entry still blocks. It proves only that `known_hosts` trusts the CA for
+  that name; it does not see the certificate, its principal or expiry, or the KRL, so the
+  cert-only login in section 5 remains the proof. `host_certificate_count` likewise proves
+  configuration, not a matching or unexpired certificate.
+  The expected host-key fingerprint can be of any key type.
+
+## Not covered here
+
+The Heimdall expiry check (warn at 45 days, fail at 14, certificate matches the live host key)
+is a separate ticket in the Heimdall project. User certificates are a separate CA and ticket.
+Enrolling real hosts, creating the real CA and the private ledger are owner-attended work.
