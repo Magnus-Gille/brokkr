@@ -910,8 +910,6 @@ run_os() {
 
   report_write "maintenance/os" "$RUN_DATE" "$summary" \
     "[\"maintenance\",\"os\",\"automated\"]"
-  report_log "maintenance" "OS maintenance report run @ $TIMESTAMP — action_needed=$any_action" \
-    "[\"maintenance\",\"os-event\",\"automated\"]"
 
   if $any_action && [[ -n "$alerts" ]]; then
     alert "🛠️ Brokkr OS maintenance ($RUN_DATE)${alerts}"
@@ -1000,8 +998,6 @@ run_deps() {
 
   report_write "maintenance/deps" "$RUN_DATE" "$summary" \
     "[\"maintenance\",\"deps\",\"automated\"]"
-  report_log "maintenance" "npm dependency report run @ $TIMESTAMP — $grand_total outdated ($grand_major major) across $checked repos, $errors error(s)" \
-    "[\"maintenance\",\"deps-event\",\"automated\"]"
 
   if [[ "$grand_total" -gt 0 || "$errors" -gt 0 ]]; then
     alert "📦 Brokkr deps ($RUN_DATE): $grand_total outdated across $checked repos ($grand_major major bump(s)), $errors check error(s). Review & bump deliberately.${summary#npm outdated ($RUN_DATE):}"
@@ -1028,8 +1024,6 @@ run_brew() {
 
   report_write "maintenance/brew/laptop" "latest" "$summary" \
     "[\"maintenance\",\"brew\",\"laptop\",\"automated\"]"
-  report_log "maintenance" "brew laptop report @ $TIMESTAMP — $ncasks cask(s) need manual upgrade, alert=$balert" \
-    "[\"maintenance\",\"brew-event\",\"automated\"]"
 
   { [[ "$ncasks" -gt 0 ]] || [[ "$balert" == "1" ]]; } && alert "🍺 $summary"
   echo "Done."
