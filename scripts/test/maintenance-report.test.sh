@@ -52,6 +52,7 @@ cat >"$TMP/services.json" <<'JSON'
 JSON
 
 PASS=0
+not() { ! "$@"; }
 FAIL=0
 check() {
   local label="$1"
@@ -112,7 +113,7 @@ echo "maintenance-report.test.sh"
 
 MODE=os run_report
 check "OS summary stores the date in its key, not its namespace" has_call memory_write maintenance/os "$(date -u +%Y-%m-%d)"
-check "OS run logs under the canonical maintenance namespace" has_call memory_log maintenance
+check "OS run writes no per-run log to the maintenance namespace (BROKKR-196)" not has_call memory_log maintenance
 check "Munin bearer is absent from curl argv" has_no_token_in_curl_argv
 check "Munin bearer reaches curl as a header on stdin" has_bearer_header_on_stdin
 check "Munin curl reads its authorization header from stdin" curl_uses_stdin_header_file
@@ -171,10 +172,10 @@ check "Munin success response returns parsed JSON data" grep -Fq '{"ok":true}' "
 
 MODE=deps run_report
 check "dependency summary stores the date in its key, not its namespace" has_call memory_write maintenance/deps "$(date -u +%Y-%m-%d)"
-check "dependency run logs under the canonical maintenance namespace" has_call memory_log maintenance
+check "dependency run writes no per-run log to the maintenance namespace (BROKKR-196)" not has_call memory_log maintenance
 
 MODE=brew run_report
-check "brew run logs under the canonical maintenance namespace" has_call memory_log maintenance
+check "brew run writes no per-run log to the maintenance namespace (BROKKR-196)" not has_call memory_log maintenance
 
 : >"$TMP/curl.argv"; : >"$TMP/calls.jsonl"
 if MOCK_MUNIN_TOKEN='' MODE=brew run_report; then no_token_rc=0; else no_token_rc=$?; fi
@@ -256,7 +257,6 @@ set_probe() { # host [extra probe lines]
   printf '%s%s' "$BASE_PROBE" "${2:-}" >"$TMP/probe-out/$1"
 }
 clear_probe() { rm -f "$TMP/probe-out/$1"; }
-not() { ! "$@"; }
 NOW_E="$(date +%s)"
 GR_ACTIVE=$'GUARDED_REBOOT=present\nGUARDED_REBOOT_LAST_ACTION=health-issues\nGUARDED_REBOOT_LAST_EPOCH='"$((NOW_E - 600))"$'\nGUARDED_REBOOT_REBOOTS_24H=1\nGUARDED_REBOOT_DEFERRALS_24H=2\nGUARDED_REBOOT_ALERTS_24H=1\nGUARDED_REBOOT_ISSUES_24H=1\nGUARDED_REBOOT_HEALTH_ISSUES_24H=1\nGUARDED_REBOOT_LAST_REBOOT_EPOCH='"$((NOW_E - 7200))"$'\nGUARDED_REBOOT_UNRECOVERED=0\nGUARDED_REBOOT_LATCHED=1\n'
 REBOOT_EPOCH=1793000000
