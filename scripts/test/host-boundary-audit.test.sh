@@ -179,5 +179,18 @@ check "kex classical also flags fallback" "$(printf '%s' "$out" | jq_py "'ssh_ke
 check "kex absent is not a finding" "$(run_audit "$TMP/ss-closed" "$TMP/sshd-closed" "$TMP/sshd-closed" "$TMP/smb-closed" --role nas --context alice@192.0.2.50 | jq_py "not any(f.startswith('ssh_kex') for f in d['findings'])" | grep -q True && echo ok)"
 check "kex content blind" "$(printf '%s' "$out" | grep -Eq 'curve25519|mlkem|nistp' && echo bad || echo ok)"
 
+# SSH host certificate (BROKKR-183): opt-in finding, counts only, never paths.
+{ cat "$TMP/sshd-closed"; echo "hostkey /etc/ssh/ssh_host_ecdsa384_key"; echo "hostcertificate /etc/ssh/ssh_host_ecdsa384_key-cert.pub"; } >"$TMP/sshd-cert"
+ARGS=(--role nas --context alice@192.0.2.50)
+out="$(run_audit "$TMP/ss-closed" "$TMP/sshd-closed" "$TMP/sshd-closed" "$TMP/smb-closed" "${ARGS[@]}")"
+check "no cert finding unless expected" "$(printf '%s' "$out" | jq_py "'ssh_host_certificate_not_configured' not in d['findings'] and d['ssh']['host_certificate_count']==0" | grep -q True && echo ok)"
+out="$(run_audit "$TMP/ss-closed" "$TMP/sshd-closed" "$TMP/sshd-closed" "$TMP/smb-closed" "${ARGS[@]}" --expect-host-certificate)"
+check "expected host certificate missing is a finding" "$(printf '%s' "$out" | jq_py "'ssh_host_certificate_not_configured' in d['findings']" | grep -q True && echo ok)"
+out="$(run_audit "$TMP/ss-closed" "$TMP/sshd-cert" "$TMP/sshd-cert" "$TMP/smb-closed" "${ARGS[@]}" --expect-host-certificate)"
+check "configured host certificate is clean" "$(printf '%s' "$out" | jq_py "'ssh_host_certificate_not_configured' not in d['findings'] and d['ssh']['host_certificate_count']==1" | grep -q True && echo ok)"
+check "host certificate output is content blind" "$(printf '%s' "$out" | grep -Eq 'ssh_host_ecdsa384|cert.pub|/etc/ssh' && echo bad || echo ok)"
+run_audit "$TMP/ss-closed" "$TMP/sshd-closed" "$TMP/sshd-closed" "$TMP/smb-closed" "${ARGS[@]}" --expect-host-certificate --fail-on-findings >/dev/null 2>&1
+check "expected certificate missing fails with --fail-on-findings" "$([ $? -eq 3 ] && echo ok)"
+
 echo "host-boundary-audit: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -179,7 +179,11 @@ def audit_ssh(contexts: list[str], timeout: int) -> dict | None:
     base = parse_keyed(out)
     global_view = sshd_view(base)
     ports = sorted({int(p) for p in base.get("port", ["22"]) if p.isdigit()}) or [22]
-    report: dict = {"global": global_view, "ports": ports, "contexts": {}}
+    # Count only: paths of host keys and certificates are never reported.
+    report: dict = {
+        "global": global_view, "ports": ports, "contexts": {},
+        "host_certificate_count": len([v for v in base.get("hostcertificate", []) if v]),
+    }
     labelled = [(f"context_{i + 1}", c) for i, c in enumerate(contexts)]
     labelled.append(("stranger", f"{STRANGER_USER}@{STRANGER_ADDR}"))
     for label, ctx in labelled:
@@ -239,7 +243,7 @@ def audit_units(timeout: int) -> dict:
     return units
 
 
-def findings(tcp: dict, udp: dict, ssh: dict | None, samba: dict | None) -> list[str]:
+def findings(tcp: dict, udp: dict, ssh: dict | None, samba: dict | None, expect_host_certificate: bool = False) -> list[str]:
     out: list[str] = []
     tp, up = tcp["ports"], udp["ports"]
     exposed = lambda ports, p: bool(set(ports.get(p, {}).get("scopes", [])) - {"loopback"})  # noqa: E731
@@ -249,6 +253,11 @@ def findings(tcp: dict, udp: dict, ssh: dict | None, samba: dict | None) -> list
         out.append("ssh_listens_on_wildcard")
     if ssh is None and any(p in tp for p in ssh_ports):
         out.append("ssh_config_not_evaluated")
+    if ssh is None and expect_host_certificate:
+        out.append("ssh_host_certificate_not_evaluated")
+    if ssh and expect_host_certificate and ssh["host_certificate_count"] == 0:
+        # Opt-in (runbooks/ssh-host-ca.md): the host is expected to serve an SSH host certificate.
+        out.append("ssh_host_certificate_not_configured")
     if ssh:
         views = [ssh["global"], *ssh["contexts"].values()]
         if any(v["password_auth"] or v["kbd_interactive"] for v in views):
@@ -309,6 +318,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="owner-only (0600) file with one USER@ADDRESS per line; avoids argv exposure")
     parser.add_argument("--timeout", type=int, default=10)
     parser.add_argument("--fail-on-findings", action="store_true")
+    parser.add_argument("--expect-host-certificate", action="store_true",
+                        help="report a finding when sshd has no HostCertificate (host enrolled in the SSH host CA)")
     return parser
 
 
@@ -345,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         tcp = parse_listeners(tcp_text, tuple(sorted(set(OBSERVED_TCP) | set(ssh_ports))))
         udp = parse_listeners(udp_text, OBSERVED_UDP)
         samba = audit_samba(args.timeout)
-        found = findings(tcp, udp, ssh, samba)
+        found = findings(tcp, udp, ssh, samba, args.expect_host_certificate)
         report = {
             "schema": SCHEMA_VERSION,
             "role": args.role,

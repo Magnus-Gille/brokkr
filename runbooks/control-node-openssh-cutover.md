@@ -45,9 +45,14 @@ Keep all of the following in an owner-only mode-0700 directory outside the
 repository:
 
 - The control node's tailnet DNS name and the operator's SSH alias for it.
-- The expected ED25519 host-key fingerprint. Read it on the host from the
-  physical console or the already-verified LAN route:
-  `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
+- The expected host-key fingerprint. Read it on the host from the physical console
+  or the already-verified LAN route: `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+  (or the `.pub` of whichever key the host serves, for example an ECDSA P-384 key).
+  If the host key is certified by the SSH host CA
+  ([ssh-host-ca.md](ssh-host-ca.md)), the workstation's `known_hosts` holds a
+  `@cert-authority` line instead of the host key; add
+  `--expected-ca-fingerprint 'SHA256:<fingerprint of the CA public key>'` to the
+  operator commands below so that line satisfies the `known_hosts` check.
 - An inventory of every person and automation that opens SSH sessions into the
   control node: source device, remote account, and owning repository. Under
   Tailscale SSH none of them needed a key in `authorized_keys`; under OpenSSH
