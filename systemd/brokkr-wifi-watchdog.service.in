@@ -1,0 +1,14 @@
+[Unit]
+Description=Brokkr bounded Wi-Fi recovery watchdog for Wi-Fi-only hosts
+Documentation=https://github.com/Magnus-Gille/brokkr/blob/main/docs/wifi-watchdog.md
+After=network.target NetworkManager.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=BROKKR_WIFI_IFACE=@IFACE@
+Environment=BROKKR_WIRED_IFACE=@WIRED_IFACE@
+Environment=BROKKR_WIFI_ALLOW_REBOOT=@ALLOW_REBOOT@
+Environment=BROKKR_WIFI_STATE_DIR=/var/lib/brokkr/wifi-watchdog
+ExecStart=@RELEASE_DIR@/scripts/wifi-watchdog.sh check
+TimeoutStartSec=90
