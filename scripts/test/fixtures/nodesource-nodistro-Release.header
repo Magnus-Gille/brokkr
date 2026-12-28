@@ -1,0 +1,6 @@
+# Captured 2026-12-28 from https://deb.nodesource.com/node_22.x/dists/nodistro/Release (header only).
+# The Origin/Label values are what apt/52brokkr-debian-updates must match; re-capture if NodeSource changes them.
+Origin: . nodistro
+Label: . nodistro
+Suite: nodistro
+Codename: nodistro
