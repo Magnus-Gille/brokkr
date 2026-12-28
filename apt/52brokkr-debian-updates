@@ -12,6 +12,13 @@
 //   * gh                     - the GitHub CLI repository (stable channel).
 //   * Tailscale              - network-exposed daemon; its Debian repository uses the
 //                              release codename as channel (BROKKR-191).
+//   * Node Source            - Node.js from the signed NodeSource apt repository
+//                              ("nodistro" channel; the major line, e.g. 22.x, is fixed
+//                              by which source the host has configured), so a Node
+//                              security release is installed without a manual ticket
+//                              (BROKKR-198). NodeSource's Release file literally says
+//                              "Origin: . nodistro" / "Label: . nodistro"; the pattern
+//                              does not pin a major line.
 // Every repository is matched by exact origin, label and codename / channel; a
 // channel that is not listed here is never admitted. A pattern that matches no
 // configured repository is a no-op, so one file serves every approved Debian-family
@@ -23,4 +30,5 @@ Unattended-Upgrade::Origins-Pattern {
         "origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation";
         "origin=gh,label=gh,codename=stable";
         "origin=Tailscale,label=Tailscale,codename=${distro_codename}";
+        "origin=. nodistro,label=. nodistro,codename=nodistro";
 };

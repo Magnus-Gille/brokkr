@@ -288,7 +288,8 @@ EXPECT_DEBIAN='"origin=Debian,codename=${distro_codename},label=Debian"
 "origin=Debian,codename=${distro_codename}-updates,label=Debian"
 "origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation"
 "origin=gh,label=gh,codename=stable"
-"origin=Tailscale,label=Tailscale,codename=${distro_codename}"'
+"origin=Tailscale,label=Tailscale,codename=${distro_codename}"
+"origin=. nodistro,label=. nodistro,codename=nodistro"'
 EXPECT_UBUNTU='"origin=Ubuntu,archive=${distro_codename}-updates,label=Ubuntu"
 "origin=Tailscale,label=Tailscale,codename=${distro_codename}"'
 check "52brokkr-debian-updates admits exactly the enumerated Debian-family channels" '[[ "$(patterns 52brokkr-debian-updates)" == "$EXPECT_DEBIAN" ]]'
@@ -297,12 +298,20 @@ check "51brokkr-claude-code admits exactly the Claude Code stable channel" \
   '[[ "$(patterns 51brokkr-claude-code)" == "\"origin=Anthropic,label=Anthropic,codename=stable\"" ]]'
 check "every non-distribution origin pattern pins a codename or channel" \
   '! { patterns 51brokkr-claude-code; patterns 52brokkr-debian-updates; patterns 52brokkr-ubuntu-updates; } | grep -vE "^\"origin=(Debian|Ubuntu|Raspberry Pi Foundation)," | grep -v "codename=" | grep -q .'
+check "Node.js security releases come only from the NodeSource nodistro channel, never on Ubuntu" \
+  '[[ "$(patterns 52brokkr-debian-updates)" == *"\"origin=. nodistro,label=. nodistro,codename=nodistro\""* && "$(patterns 52brokkr-ubuntu-updates)" != *"nodistro"* && "$(patterns 51brokkr-claude-code)" != *"nodistro"* ]]'
 check "Debian-family hosts admit Tailscale pinned to their release codename" '[[ "$(patterns 52brokkr-debian-updates)" == *"\"origin=Tailscale,label=Tailscale,codename=\${distro_codename}\""* ]]'
 check "no -backports or -proposed pattern in the regular-update drop-ins" \
   '! { patterns 52brokkr-debian-updates; patterns 52brokkr-ubuntu-updates; } | grep -Eq "backports|proposed"'
 check "the security baseline keeps Automatic-Reboot false and lists only Debian-Security" \
   'grep -q "^Unattended-Upgrade::Automatic-Reboot \"false\";" "$ROOT/apt/50unattended-upgrades" && [[ "$(patterns 50unattended-upgrades)" == "\"origin=Debian,codename=\${distro_codename}-security,label=Debian-Security\"" ]]'
 check "no apt file enables a reboot" '! grep -E "Automatic-Reboot[^\"]*\"true\"" "$ROOT"/apt/*'
+
+# The NodeSource pattern must equal the fields in the captured upstream Release header.
+FX="$HERE/fixtures/nodesource-nodistro-Release.header"
+fx() { sed -n "s/^$1: //p" "$FX"; }
+check "the NodeSource pattern matches the captured upstream Release Origin, Label and Codename" \
+  '[[ "$(patterns 52brokkr-debian-updates | grep nodistro)" == "\"origin=$(fx Origin),label=$(fx Label),codename=$(fx Codename)\"" ]]'
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"

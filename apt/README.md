@@ -12,7 +12,7 @@ SSH and pushes only the files that fit it.
 | `20auto-upgrades` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/20auto-upgrades` | Enables the stock `apt-daily` / `apt-daily-upgrade` timers to refresh package lists and run unattended-upgrades |
 | `50unattended-upgrades` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/50unattended-upgrades` | Security baseline: Debian-Security archive only, `Automatic-Reboot "false"` |
 | `51brokkr-claude-code` | all | `/etc/apt/apt.conf.d/51brokkr-claude-code` | Adds the Claude Code apt repository to the allowed origins (a drop-in, so it also works beside a distribution's own `50unattended-upgrades`, as on an Ubuntu host) |
-| `52brokkr-debian-updates` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/52brokkr-debian-updates` | Regular updates: Debian stable and stable-updates, the Raspberry Pi archive (kernel, firmware, `rpi-eeprom`), `gh` (stable channel), and Tailscale (release-codename channel) |
+| `52brokkr-debian-updates` | Debian / Raspberry Pi OS | `/etc/apt/apt.conf.d/52brokkr-debian-updates` | Regular updates: Debian stable and stable-updates, the Raspberry Pi archive (kernel, firmware, `rpi-eeprom`), `gh` (stable channel), Tailscale (release-codename channel), and Node.js from NodeSource (`nodistro` channel) |
 | `52brokkr-ubuntu-updates` | Ubuntu | `/etc/apt/apt.conf.d/52brokkr-ubuntu-updates` | Regular updates: Ubuntu `-updates` plus Tailscale (its release-codename channel), added beside the distribution's own `50unattended-upgrades` (release, `-security`, ESM) |
 
 On an Ubuntu host the distribution's `20auto-upgrades` and `50unattended-upgrades` are never
@@ -34,7 +34,12 @@ files), and a `52brokkr-*` drop-in already present there is removed and reported
   - Debian / Raspberry Pi OS (`52brokkr-debian-updates`): Debian `stable` (point releases) and
     `stable-updates`; the Raspberry Pi Foundation archive, which carries the Pi kernel, firmware
     and `rpi-eeprom` and is not part of Debian-Security; `gh` (the GitHub CLI, channel
-    `stable`); and Tailscale from its Debian release-codename channel (`codename=${distro_codename}`).
+    `stable`); Tailscale from its Debian release-codename channel (`codename=${distro_codename}`);
+    and Node.js from the NodeSource repository (`origin=. nodistro,label=. nodistro,codename=nodistro`,
+    BROKKR-198). The drop-in only admits the origin: a host gets Node security releases only after
+    its owner has added the signed NodeSource source for the wanted major line (for example 22.x)
+    and listed the host in `BROKKR_REGULAR_UPDATE_HOSTS`. The pattern does not pin a major line;
+    the configured source does. Brokkr does not add the NodeSource source itself.
   - Ubuntu (`52brokkr-ubuntu-updates`): `-updates`, and Tailscale (a network-exposed daemon) from
     its release-codename channel (`codename=${distro_codename}`). Not `-backports`, not
     `-proposed`.
@@ -71,6 +76,16 @@ files), and a `52brokkr-*` drop-in already present there is removed and reported
   stays report-only.
 - **Repair interrupted dpkg** on next run (`AutoFixInterruptedDpkg true`).
 - **Minimal steps** — upgrade in small increments so a power loss leaves a consistent system.
+
+### Node.js and service restarts (open, BROKKR-198)
+
+Running Node services keep the old binary until restarted. They must be restarted one at a time
+with a health check, never Munin during the nightly backups (from about 03:00), and never a
+service that is stopped on purpose. `needrestart` is installed on every host and Brokkr ships no
+configuration for it, so it **may restart Node services itself** after an unattended upgrade
+(unverified: read `needrestart`'s effective mode on the host before the first approved Node
+update). Ordered, health-checked restarts are not automated yet; until they are, the operator
+checks the services after a Node update (as was done for GOPS-29).
 
 ## Applying changes
 
