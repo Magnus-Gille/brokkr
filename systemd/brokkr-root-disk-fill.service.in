@@ -1,0 +1,14 @@
+[Unit]
+Description=Brokkr read-only root disk fill-level collector
+Documentation=https://github.com/Magnus-Gille/brokkr/blob/main/docs/root-disk-collector.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ProtectSystem=strict
+ReadWritePaths=/var/lib/brokkr/root-disk
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ExecStart=/usr/bin/python3 @RELEASE_DIR@/scripts/root-disk-collector.py fill --mounts / --warn-pct 85 --crit-pct 92 --out-json /var/lib/brokkr/root-disk/free-space.json --out-heimdall /var/lib/brokkr/root-disk/heimdall-fill.json
+TimeoutStartSec=30

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Brokkr weekly root disk top-consumers report (Sundays 04:10)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:10:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=brokkr-root-disk-consumers.service
+
+[Install]
+WantedBy=timers.target
