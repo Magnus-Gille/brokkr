@@ -82,6 +82,62 @@ const OVERLAY_ID = /^[a-z][a-z0-9-]{2,52}$/;
 const uniqueSubset = (value, allowed) =>
   Array.isArray(value) && value.length > 0 && new Set(value).size === value.length && value.every((item) => allowed.includes(item));
 
+const assertOverlayFileStat = (stat) => {
+  if (!stat.isFile()) fail("overlay must be a regular non-symlink file");
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) fail("overlay must be owned by the current user");
+  if ((stat.mode & 0o077) !== 0) fail("overlay must not be group/other accessible");
+};
+
+const readOverlayJson = (fd) => {
+  try {
+    return JSON.parse(fs.readFileSync(fd, "utf8"));
+  } catch {
+    fail("overlay is not valid JSON");
+  }
+};
+
+const validateOverlayCapabilities = (parsed) => {
+  if (parsed.uptime_class !== undefined && !["always_on", "best_effort"].includes(parsed.uptime_class)) {
+    fail("overlay uptime_class must be always_on or best_effort");
+  }
+  if (parsed.deployment_mechanisms !== undefined && !uniqueSubset(parsed.deployment_mechanisms, DEPLOYMENT_MECHANISMS)) {
+    fail(`overlay deployment_mechanisms must be a unique non-empty subset of ${DEPLOYMENT_MECHANISMS.join("/")}`);
+  }
+  if (parsed.health_reporting !== undefined && !["supported", "unsupported"].includes(parsed.health_reporting)) {
+    fail("overlay health_reporting must be supported or unsupported");
+  }
+};
+
+const validateOverlayStorage = (logicalStorage) => {
+  if (logicalStorage === undefined) return;
+  const valid = Array.isArray(logicalStorage) && logicalStorage.length > 0 &&
+    logicalStorage.every((entry) =>
+      entry !== null && typeof entry === "object" && !Array.isArray(entry) &&
+      JSON.stringify(Object.keys(entry).sort()) === '["class","mount"]' &&
+      STORAGE_CLASSES.includes(entry.class) && typeof entry.mount === "string" && entry.mount.startsWith("/"));
+  if (!valid) fail(`overlay logical_storage entries must be {class: ${STORAGE_CLASSES.join("/")}, mount: /absolute/path}`);
+};
+
+const validateOverlayWorkloads = (workloads) => {
+  if (workloads === undefined) return;
+  const valid = Array.isArray(workloads) && new Set(workloads).size === workloads.length &&
+    workloads.every((id) => typeof id === "string" && OVERLAY_ID.test(id));
+  if (!valid) fail("overlay workloads must be unique ids matching ^[a-z][a-z0-9-]{2,52}$");
+};
+
+const validateOverlayObject = (parsed) => {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) fail("overlay must be a JSON object");
+  for (const key of Object.keys(parsed)) {
+    if (!OVERLAY_KEYS.includes(key)) fail("overlay contains an unsupported key");
+  }
+  validateOverlayCapabilities(parsed);
+  validateOverlayStorage(parsed.logical_storage);
+  validateOverlayWorkloads(parsed.workloads);
+  if (parsed.backup_roles !== undefined && !uniqueSubset(parsed.backup_roles, ["producer", "consumer"])) {
+    fail("overlay backup_roles must be a unique non-empty subset of producer/consumer");
+  }
+};
+
 function loadOverlay(overlayPath) {
   const noFollow = fs.constants.O_NOFOLLOW;
   if (typeof noFollow !== "number") fail("secure owner overlay reads are unsupported on this platform");
@@ -92,45 +148,9 @@ function loadOverlay(overlayPath) {
     fail("overlay is unreadable or not a regular non-symlink file");
   }
   try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) fail("overlay must be a regular non-symlink file");
-    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) fail("overlay must be owned by the current user");
-    if ((stat.mode & 0o077) !== 0) fail("overlay must not be group/other accessible");
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(fd, "utf8"));
-    } catch {
-      fail("overlay is not valid JSON");
-    }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) fail("overlay must be a JSON object");
-    for (const key of Object.keys(parsed)) {
-      if (!OVERLAY_KEYS.includes(key)) fail("overlay contains an unsupported key");
-    }
-    if (parsed.uptime_class !== undefined && !["always_on", "best_effort"].includes(parsed.uptime_class)) {
-      fail("overlay uptime_class must be always_on or best_effort");
-    }
-    if (parsed.deployment_mechanisms !== undefined && !uniqueSubset(parsed.deployment_mechanisms, DEPLOYMENT_MECHANISMS)) {
-      fail(`overlay deployment_mechanisms must be a unique non-empty subset of ${DEPLOYMENT_MECHANISMS.join("/")}`);
-    }
-    if (parsed.health_reporting !== undefined && !["supported", "unsupported"].includes(parsed.health_reporting)) {
-      fail("overlay health_reporting must be supported or unsupported");
-    }
-    if (parsed.logical_storage !== undefined) {
-      const valid = Array.isArray(parsed.logical_storage) && parsed.logical_storage.length > 0 &&
-        parsed.logical_storage.every((entry) =>
-          entry !== null && typeof entry === "object" && !Array.isArray(entry) &&
-          JSON.stringify(Object.keys(entry).sort()) === '["class","mount"]' &&
-          STORAGE_CLASSES.includes(entry.class) && typeof entry.mount === "string" && entry.mount.startsWith("/"));
-      if (!valid) fail(`overlay logical_storage entries must be {class: ${STORAGE_CLASSES.join("/")}, mount: /absolute/path}`);
-    }
-    if (parsed.workloads !== undefined) {
-      const valid = Array.isArray(parsed.workloads) && new Set(parsed.workloads).size === parsed.workloads.length &&
-        parsed.workloads.every((id) => typeof id === "string" && OVERLAY_ID.test(id));
-      if (!valid) fail("overlay workloads must be unique ids matching ^[a-z][a-z0-9-]{2,52}$");
-    }
-    if (parsed.backup_roles !== undefined && !uniqueSubset(parsed.backup_roles, ["producer", "consumer"])) {
-      fail("overlay backup_roles must be a unique non-empty subset of producer/consumer");
-    }
+    assertOverlayFileStat(fs.fstatSync(fd));
+    const parsed = readOverlayJson(fd);
+    validateOverlayObject(parsed);
     return parsed;
   } finally {
     fs.closeSync(fd);
