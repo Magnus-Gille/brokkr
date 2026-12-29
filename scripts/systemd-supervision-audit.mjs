@@ -124,30 +124,46 @@ function validateCountBound(policy, label) {
   if (policy.min > policy.max) die(`invalid ${label} range`);
 }
 
-function validateBaseline(baseline) {
-  if (baseline.baseline_id !== CANONICAL_BASELINE_ID) die();
-  for (const shape of ["long-running", "oneshot"]) {
-    const policy = baseline.workloads[shape];
-    if (policy.unit_type !== "service" || !Array.isArray(policy.restart.allowed) || policy.restart.allowed.length === 0 || new Set(policy.restart.allowed).size !== policy.restart.allowed.length) die(`invalid ${shape} policy`);
-    validateBound(policy.restart.delay, `${shape} restart delay`);
-    validateBound(policy.start_limits.interval, `${shape} start-limit interval`);
-    validateCountBound(policy.start_limits.burst, `${shape} start-limit burst`);
-    validateBound(policy.timeouts.start, `${shape} start timeout`);
-    validateBound(policy.timeouts.stop, `${shape} stop timeout`);
-    if (typeof policy.timeouts.runtime.allow_infinity !== "boolean") die(`invalid ${shape} runtime policy`);
-    validateBound(policy.timeouts.runtime, `${shape} runtime timeout`);
-    if (!policy.oom.allowed.every(value => ["stop", "kill"].includes(value))) die(`invalid ${shape} OOM policy`);
+function validateServiceWorkloadPolicy(policy, shape) {
+  const allowed = policy.restart.allowed;
+  if (policy.unit_type !== "service" || !Array.isArray(allowed) || allowed.length === 0 ||
+      new Set(allowed).size !== allowed.length) {
+    die(`invalid ${shape} policy`);
   }
-  const timer = baseline.workloads.timer;
+  validateBound(policy.restart.delay, `${shape} restart delay`);
+  validateBound(policy.start_limits.interval, `${shape} start-limit interval`);
+  validateCountBound(policy.start_limits.burst, `${shape} start-limit burst`);
+  validateBound(policy.timeouts.start, `${shape} start timeout`);
+  validateBound(policy.timeouts.stop, `${shape} stop timeout`);
+  if (typeof policy.timeouts.runtime.allow_infinity !== "boolean") die(`invalid ${shape} runtime policy`);
+  validateBound(policy.timeouts.runtime, `${shape} runtime timeout`);
+  if (!policy.oom.allowed.every(value => ["stop", "kill"].includes(value))) die(`invalid ${shape} OOM policy`);
+}
+
+function validateTimerWorkloadPolicy(timer) {
   validateBound(timer.start_limits.interval, "timer start-limit interval");
   validateCountBound(timer.start_limits.burst, "timer start-limit burst");
   validateBound(timer.accuracy, "timer accuracy");
   if (timer.schedule.calendar_directive !== "OnCalendar" || timer.schedule.classes_exclusive !== true ||
-      timer.schedule.monotonic_directives.length !== 4 || !timer.schedule.monotonic_directives.every(value => TIMER_SCHEDULE_DIRECTIVES.includes(value))) die("invalid timer schedule policy");
+      timer.schedule.monotonic_directives.length !== 4 ||
+      !timer.schedule.monotonic_directives.every(value => TIMER_SCHEDULE_DIRECTIVES.includes(value))) {
+    die("invalid timer schedule policy");
+  }
+}
+
+function validateBaseline(baseline) {
+  if (baseline.baseline_id !== CANONICAL_BASELINE_ID) die();
+  for (const shape of ["long-running", "oneshot"]) {
+    validateServiceWorkloadPolicy(baseline.workloads[shape], shape);
+  }
+  validateTimerWorkloadPolicy(baseline.workloads.timer);
   if (baseline.watchdog.min_seconds > baseline.watchdog.max_seconds) die("invalid watchdog range");
   if (!Array.isArray(baseline.watchdog.requires_types) || baseline.watchdog.requires_types.length !== 2 ||
       !["notify", "notify-reload"].every(value => baseline.watchdog.requires_types.includes(value))) die();
-  if (baseline.observations.fields.length !== REQUIRED_OBSERVATION_FIELDS.length || !REQUIRED_OBSERVATION_FIELDS.every(field => baseline.observations.fields.includes(field))) die("observation policy omits required evidence");
+  if (baseline.observations.fields.length !== REQUIRED_OBSERVATION_FIELDS.length ||
+      !REQUIRED_OBSERVATION_FIELDS.every(field => baseline.observations.fields.includes(field))) {
+    die("observation policy omits required evidence");
+  }
 }
 
 function normalizeRegistryUnitName(rawName, type) {
@@ -210,22 +226,36 @@ function loadDeclarations(declarations, registry) {
   return result;
 }
 
+function validateObservedTimestamps(unit) {
+  if (unit.restart !== null && (!utc(unit.restart.window_start) || !utc(unit.restart.window_end))) {
+    die("observed restart evidence is malformed");
+  }
+  if (unit.timer === null) return;
+  const lastValid = unit.timer.last_run_at === null || utc(unit.timer.last_run_at);
+  const nextValid = unit.timer.next_run_at === null || utc(unit.timer.next_run_at);
+  if (!lastValid || !nextValid) die("observed timer evidence is malformed");
+}
+
+function loadNotifiers(rawNotifiers, registry) {
+  const systemNodeIds = new Set([...registry.units.values()].filter(unit => unit.scope === "system").map(unit => unit.target_node_id));
+  const notifiers = new Map();
+  for (const notifier of rawNotifiers ?? []) {
+    if (!systemNodeIds.has(notifier.target_node_id) || notifiers.has(notifier.target_node_id)) die();
+    notifiers.set(notifier.target_node_id, notifier.status ?? "unknown");
+  }
+  return notifiers;
+}
+
 function loadObservations(observations, registry) {
   if (!utc(observations.observed_at)) die("observed timestamp is malformed");
   const units = new Map();
   for (const unit of observations.units) {
     const key = unitKey(unit.target_node_id, unit.scope, unit.name);
     if (!registry.units.has(key) || units.has(key)) die("observations contain an unknown or duplicate unit");
-    if (unit.restart !== null && (!utc(unit.restart.window_start) || !utc(unit.restart.window_end))) die("observed restart evidence is malformed");
-    if (unit.timer !== null && ((unit.timer.last_run_at !== null && !utc(unit.timer.last_run_at)) || (unit.timer.next_run_at !== null && !utc(unit.timer.next_run_at)))) die("observed timer evidence is malformed");
+    validateObservedTimestamps(unit);
     units.set(key, unit);
   }
-  const systemNodeIds = new Set([...registry.units.values()].filter(unit => unit.scope === "system").map(unit => unit.target_node_id));
-  const notifiers = new Map();
-  for (const notifier of observations.notifiers ?? []) {
-    if (!systemNodeIds.has(notifier.target_node_id) || notifiers.has(notifier.target_node_id)) die();
-    notifiers.set(notifier.target_node_id, notifier.status ?? "unknown");
-  }
+  const notifiers = loadNotifiers(observations.notifiers, registry);
   return { units, notifiers };
 }
 
@@ -357,40 +387,27 @@ function terminalFailureHandlerIncomingCount(terminal, declarations, registry, p
   return incoming;
 }
 
-function checkFailureDelivery(state, declaration, registry, baseline, declarations) {
-  const policy = baseline.scopes[state.unit.scope].failure_delivery;
-  const configured = listValue(directiveValue(declaration.directives, "OnFailure"));
-  if (policy.mode === "brokkr-systemd-failure") {
-    if (declaration.failure_handler_role !== policy.service_role) addFinding(state, "failure_handler_role_scope_contradiction");
-    if (configured.length === 0) addFinding(state, "failure_delivery_missing");
-    if (configured.length > 1) addFinding(state, "failure_delivery_duplicate");
-    if (configured.length === 1 && configured[0] !== CANONICAL_FAILURE_TARGET) addFinding(state, "failure_delivery_target_unexpected");
-    return;
-  }
-  if (policy.mode !== "component-owner") {
-    addFinding(state, "failure_delivery_policy_unsupported");
-    return;
-  }
-  if (declaration.failure_handler_role === policy.terminal_handler_role) {
-    if (directiveValue(declaration.directives, "Type") !== policy.terminal_handler_type) addFinding(state, "terminal_failure_handler_type_unsafe", "error", "component-owner");
-    if (directiveValue(declaration.directives, "Restart") !== policy.terminal_handler_restart) addFinding(state, "terminal_failure_handler_restart_unsafe", "error", "component-owner");
-    if (policy.terminal_handler_on_failure === "forbidden" && configured.length !== 0) addFinding(state, "terminal_failure_handler_delivery_forbidden", "error", "component-owner");
-    if (terminalFailureHandlerIncomingCount(state.unit, declarations, registry, policy) < policy.terminal_handler_min_incoming) addFinding(state, "terminal_handler_unreferenced", "error", "component-owner");
-    return;
-  }
-  if (declaration.failure_handler_role !== policy.service_role) {
-    addFinding(state, "failure_handler_role_unsupported", "error", "component-owner");
-    return;
-  }
-  if (configured.length === 0) {
-    addFinding(state, "failure_delivery_missing", "error", "component-owner");
-    return;
-  }
-  if (configured.length > 1) {
-    addFinding(state, "failure_delivery_duplicate", "error", "component-owner");
-    return;
-  }
-  const targetName = configured[0];
+function checkSubstrateFailureDelivery(state, declaration, configured, policy) {
+  if (declaration.failure_handler_role !== policy.service_role) addFinding(state, "failure_handler_role_scope_contradiction");
+  if (configured.length === 0) addFinding(state, "failure_delivery_missing");
+  if (configured.length > 1) addFinding(state, "failure_delivery_duplicate");
+  if (configured.length === 1 && configured[0] !== CANONICAL_FAILURE_TARGET) addFinding(state, "failure_delivery_target_unexpected");
+}
+
+function checkTerminalFailureHandler(state, declaration, configured, registry, declarations, policy) {
+  if (directiveValue(declaration.directives, "Type") !== policy.terminal_handler_type) addFinding(state, "terminal_failure_handler_type_unsafe", "error", "component-owner");
+  if (directiveValue(declaration.directives, "Restart") !== policy.terminal_handler_restart) addFinding(state, "terminal_failure_handler_restart_unsafe", "error", "component-owner");
+  if (policy.terminal_handler_on_failure === "forbidden" && configured.length !== 0) addFinding(state, "terminal_failure_handler_delivery_forbidden", "error", "component-owner");
+  if (terminalFailureHandlerIncomingCount(state.unit, declarations, registry, policy) < policy.terminal_handler_min_incoming) addFinding(state, "terminal_handler_unreferenced", "error", "component-owner");
+}
+
+function checkUserFailureTargetDeclaration(state, targetDeclaration, policy) {
+  if (!targetDeclaration) addFinding(state, "failure_delivery_target_undeclared", "error", "component-owner");
+  else if (targetDeclaration.failure_handler_role !== policy.terminal_handler_role) addFinding(state, "failure_delivery_target_nonterminal", "error", "component-owner");
+  else if (!terminalFailureHandlerValid(targetDeclaration, policy)) addFinding(state, "failure_delivery_target_terminal_invalid", "error", "component-owner");
+}
+
+function checkUserFailureDeliveryTarget(state, targetName, registry, declarations, policy) {
   if (targetName === CANONICAL_FAILURE_TARGET) {
     addFinding(state, "scope_delivery_contradiction", "error", "component-owner");
     return;
@@ -409,26 +426,81 @@ function checkFailureDelivery(state, declaration, registry, baseline, declaratio
     addFinding(state, "failure_delivery_target_mismatch", "error", "component-owner");
     return;
   }
-  const targetDeclaration = declarations.get(target.key);
-  if (!targetDeclaration) addFinding(state, "failure_delivery_target_undeclared", "error", "component-owner");
-  else if (targetDeclaration.failure_handler_role !== policy.terminal_handler_role) addFinding(state, "failure_delivery_target_nonterminal", "error", "component-owner");
-  else if (!terminalFailureHandlerValid(targetDeclaration, policy)) addFinding(state, "failure_delivery_target_terminal_invalid", "error", "component-owner");
+  checkUserFailureTargetDeclaration(state, declarations.get(target.key), policy);
   if (userFailureDeliveryHasCycle(state.unit.key, declarations, registry)) addFinding(state, "failure_delivery_cycle", "error", "component-owner");
 }
 
-function checkServiceDirectives(state, declaration, policy, shape, registry, baseline, declarations) {
-  const directives = declaration.directives;
-  if (SERVICE_TIMER_DIRECTIVES.some(key => has(directives, key))) addFinding(state, "service_timer_directive_forbidden");
+function checkFailureDelivery(state, declaration, registry, baseline, declarations) {
+  const policy = baseline.scopes[state.unit.scope].failure_delivery;
+  const configured = listValue(directiveValue(declaration.directives, "OnFailure"));
+  if (policy.mode === "brokkr-systemd-failure") {
+    checkSubstrateFailureDelivery(state, declaration, configured, policy);
+    return;
+  }
+  if (policy.mode !== "component-owner") {
+    addFinding(state, "failure_delivery_policy_unsupported");
+    return;
+  }
+  if (declaration.failure_handler_role === policy.terminal_handler_role) {
+    checkTerminalFailureHandler(state, declaration, configured, registry, declarations, policy);
+    return;
+  }
+  if (declaration.failure_handler_role !== policy.service_role) {
+    addFinding(state, "failure_handler_role_unsupported", "error", "component-owner");
+    return;
+  }
+  if (configured.length === 0) {
+    addFinding(state, "failure_delivery_missing", "error", "component-owner");
+    return;
+  }
+  if (configured.length > 1) {
+    addFinding(state, "failure_delivery_duplicate", "error", "component-owner");
+    return;
+  }
+  checkUserFailureDeliveryTarget(state, configured[0], registry, declarations, policy);
+}
+
+function checkServiceType(state, directives, shape) {
   const type = directiveValue(directives, "Type");
   const allowedTypes = shape === "oneshot" ? ["oneshot"] : ["simple", "exec", "notify", "notify-reload", "forking"];
   if (type === undefined) addFinding(state, "service_type_missing");
   else if (typeof type !== "string" || !allowedTypes.includes(type)) addFinding(state, "service_type_unsafe");
+  return type;
+}
 
+function checkServiceRestart(state, directives, policy) {
   const restart = checkRequiredValue(state, directives, "Restart", policy.restart, "restart_policy_missing", "restart_policy_unsafe");
   const restartDelay = directiveValue(directives, "RestartSec");
   if (policy.restart.delay.required) checkBoundDirective(state, directives, "RestartSec", policy.restart.delay, "restart_delay_missing", "restart_delay_unsafe");
   else if (restartDelay !== undefined) addFinding(state, "restart_delay_forbidden");
   if (restart === "no" && restartDelay !== undefined) addFinding(state, "restart_delay_forbidden");
+}
+
+function checkServiceReadinessAndHeartbeat(state, declaration, policy, shape) {
+  if (policy.readiness.required && declaration.readiness !== "present") addFinding(state, "readiness_missing", "error", "component-owner");
+  if (shape === "long-running" && declaration.heartbeat.app_heartbeat !== "present") addFinding(state, "heartbeat_missing", "error", "component-owner");
+  if (shape === "oneshot" && declaration.heartbeat.app_heartbeat !== "not-applicable") addFinding(state, "heartbeat_shape_contradiction", "error", "component-owner");
+}
+
+function checkServiceWatchdog(state, declaration, directives, type, watchdogPolicy) {
+  const watchdog = directiveValue(directives, watchdogPolicy.directive);
+  if (watchdog === undefined) return false;
+  const seconds = parseNumber(watchdog);
+  if (seconds === null || seconds === Infinity || seconds < watchdogPolicy.min_seconds || seconds > watchdogPolicy.max_seconds) {
+    addFinding(state, "watchdog_unsafe");
+  }
+  if (!watchdogPolicy.requires_types.includes(type)) addFinding(state, "watchdog_requires_notify", "error", "component-owner");
+  const missingHeartbeat = watchdogPolicy.requires_app_heartbeat && declaration.heartbeat.app_heartbeat !== "present";
+  const unverifiedLiveLock = watchdogPolicy.requires_live_lock_fixture && declaration.heartbeat.live_lock_fixture !== "passed";
+  if (missingHeartbeat || unverifiedLiveLock) addFinding(state, "watchdog_heartbeat_unverified", "error", "component-owner");
+  return true;
+}
+
+function checkServiceDirectives(state, declaration, policy, shape, registry, baseline, declarations) {
+  const directives = declaration.directives;
+  if (SERVICE_TIMER_DIRECTIVES.some(key => has(directives, key))) addFinding(state, "service_timer_directive_forbidden");
+  const type = checkServiceType(state, directives, shape);
+  checkServiceRestart(state, directives, policy);
 
   const burst = checkCountDirective(state, directives, "StartLimitBurst", policy.start_limits.burst, "start_limit_burst_missing", "start_limit_burst_unsafe");
   const interval = checkBoundDirective(state, directives, "StartLimitIntervalSec", policy.start_limits.interval, "start_limit_interval_missing", "start_limit_interval_unsafe");
@@ -438,19 +510,8 @@ function checkServiceDirectives(state, declaration, policy, shape, registry, bas
   checkRequiredValue(state, directives, "OOMPolicy", policy.oom, "oom_policy_missing", "oom_policy_unsafe");
   checkFailureDelivery(state, declaration, registry, baseline, declarations);
 
-  if (policy.readiness.required && declaration.readiness !== "present") addFinding(state, "readiness_missing", "error", "component-owner");
-  if (shape === "long-running" && declaration.heartbeat.app_heartbeat !== "present") addFinding(state, "heartbeat_missing", "error", "component-owner");
-  if (shape === "oneshot" && declaration.heartbeat.app_heartbeat !== "not-applicable") addFinding(state, "heartbeat_shape_contradiction", "error", "component-owner");
-
-  const watchdog = directiveValue(directives, baseline.watchdog.directive);
-  const watchdogConfigured = watchdog !== undefined;
-  if (watchdogConfigured) {
-    const seconds = parseNumber(watchdog);
-    if (seconds === null || seconds === Infinity || seconds < baseline.watchdog.min_seconds || seconds > baseline.watchdog.max_seconds) addFinding(state, "watchdog_unsafe");
-    if (!baseline.watchdog.requires_types.includes(type)) addFinding(state, "watchdog_requires_notify", "error", "component-owner");
-    if ((baseline.watchdog.requires_app_heartbeat && declaration.heartbeat.app_heartbeat !== "present") ||
-        (baseline.watchdog.requires_live_lock_fixture && declaration.heartbeat.live_lock_fixture !== "passed")) addFinding(state, "watchdog_heartbeat_unverified", "error", "component-owner");
-  }
+  checkServiceReadinessAndHeartbeat(state, declaration, policy, shape);
+  const watchdogConfigured = checkServiceWatchdog(state, declaration, directives, type, baseline.watchdog);
   return { burst, interval, watchdogConfigured };
 }
 
@@ -479,47 +540,77 @@ function validMonotonicValue(value) {
   return parsed !== null && parsed !== Infinity && parsed >= 0;
 }
 
+function checkTimerTarget(state, directives, registry, baseline, declarations) {
+  const targetResolution = resolveTimerTarget(directiveValue(directives, "Unit"), state.unit, registry);
+  if (!targetResolution.target) {
+    addFinding(state, targetResolution.elsewhere ? "timer_target_mismatch" : "timer_target_missing");
+    return;
+  }
+  if (targetResolution.target.type !== "service" || targetResolution.target.owner !== state.unit.owner) {
+    addFinding(state, "timer_target_mismatch");
+    return;
+  }
+  const targetDeclaration = declarations.get(targetResolution.target.key);
+  if (!targetDeclaration) addFinding(state, "timer_target_declaration_missing");
+  else if (targetDeclaration.failure_handler_role !== baseline.scopes[state.unit.scope].failure_delivery.service_role) {
+    addFinding(state, "timer_target_terminal_handler");
+  }
+}
+
+function checkTimerMonotonicSchedule(state, directives, monotonicDirectives) {
+  let monotonicValid = false;
+  for (const key of monotonicDirectives) {
+    if (!has(directives, key)) continue;
+    if (validMonotonicValue(directiveValue(directives, key))) monotonicValid = true;
+    else addFinding(state, "timer_schedule_value_unsafe");
+  }
+  return monotonicValid;
+}
+
+function deriveTimerClass(calendarValid, monotonicValid) {
+  if (calendarValid && !monotonicValid) return "calendar";
+  if (monotonicValid && !calendarValid) return "monotonic";
+  return null;
+}
+
+function checkTimerSchedule(state, directives, schedulePolicy) {
+  const calendarDirective = schedulePolicy.calendar_directive;
+  const calendarPresent = has(directives, calendarDirective);
+  const calendarValid = calendarPresent && validCalendarValue(directiveValue(directives, calendarDirective));
+  if (calendarPresent && !calendarValid) addFinding(state, "timer_schedule_value_unsafe");
+
+  const monotonicValid = checkTimerMonotonicSchedule(state, directives, schedulePolicy.monotonic_directives);
+  if (!calendarValid && !monotonicValid) addFinding(state, "timer_schedule_missing");
+  if (schedulePolicy.classes_exclusive && calendarValid && monotonicValid) addFinding(state, "timer_schedule_mixed");
+  return { timerClass: deriveTimerClass(calendarValid, monotonicValid) };
+}
+
+function checkTimerPersistence(state, directives, timerClass, policy) {
+  const persistent = directiveValue(directives, "Persistent");
+  if (timerClass === "calendar" && policy.calendar.persistence_required && persistent !== true) {
+    addFinding(state, "timer_not_persistent");
+  }
+  if (timerClass === "monotonic" && policy.monotonic.persistence_directive === "absent-or-false" && persistent !== undefined && persistent !== false) {
+    addFinding(state, "timer_persistence_forbidden");
+  }
+}
+
 function checkTimerDirectives(state, declaration, registry, baseline, declarations) {
   const directives = declaration.directives;
   const failureRoleValid = declaration.failure_handler_role === baseline.scopes[state.unit.scope].failure_delivery.service_role;
   if (!failureRoleValid) addFinding(state, "failure_handler_role_timer_contradiction");
   if (TIMER_SERVICE_DIRECTIVES.some(key => has(directives, key))) addFinding(state, "timer_service_directive_forbidden");
 
-  const targetResolution = resolveTimerTarget(directiveValue(directives, "Unit"), state.unit, registry);
-  if (!targetResolution.target) addFinding(state, targetResolution.elsewhere ? "timer_target_mismatch" : "timer_target_missing");
-  else if (targetResolution.target.type !== "service" || targetResolution.target.owner !== state.unit.owner) addFinding(state, "timer_target_mismatch");
-  else {
-    const targetDeclaration = declarations.get(targetResolution.target.key);
-    if (!targetDeclaration) addFinding(state, "timer_target_declaration_missing");
-    else if (targetDeclaration.failure_handler_role !== baseline.scopes[state.unit.scope].failure_delivery.service_role) addFinding(state, "timer_target_terminal_handler");
-  }
+  checkTimerTarget(state, directives, registry, baseline, declarations);
 
   const policy = baseline.workloads.timer;
   checkCountDirective(state, directives, "StartLimitBurst", policy.start_limits.burst, "start_limit_burst_missing", "start_limit_burst_unsafe");
   checkBoundDirective(state, directives, "StartLimitIntervalSec", policy.start_limits.interval, "start_limit_interval_missing", "start_limit_interval_unsafe");
   if (failureRoleValid) checkFailureDelivery(state, declaration, registry, baseline, declarations);
-  const calendarDirective = policy.schedule.calendar_directive;
-  const calendarPresent = has(directives, calendarDirective);
-  const calendarValid = calendarPresent && validCalendarValue(directiveValue(directives, calendarDirective));
-  if (calendarPresent && !calendarValid) addFinding(state, "timer_schedule_value_unsafe");
-
-  let monotonicPresent = false;
-  let monotonicValid = false;
-  for (const key of policy.schedule.monotonic_directives) {
-    if (!has(directives, key)) continue;
-    monotonicPresent = true;
-    if (validMonotonicValue(directiveValue(directives, key))) monotonicValid = true;
-    else addFinding(state, "timer_schedule_value_unsafe");
-  }
-  if (!calendarValid && !monotonicValid) addFinding(state, "timer_schedule_missing");
-  if (policy.schedule.classes_exclusive && calendarValid && monotonicValid) addFinding(state, "timer_schedule_mixed");
-  const timerClass = calendarValid && !monotonicValid ? "calendar" : monotonicValid && !calendarValid ? "monotonic" : null;
-
-  const persistent = directiveValue(directives, "Persistent");
-  if (timerClass === "calendar" && policy.calendar.persistence_required && persistent !== true) addFinding(state, "timer_not_persistent");
-  if (timerClass === "monotonic" && policy.monotonic.persistence_directive === "absent-or-false" && persistent !== undefined && persistent !== false) addFinding(state, "timer_persistence_forbidden");
+  const { timerClass } = checkTimerSchedule(state, directives, policy.schedule);
+  checkTimerPersistence(state, directives, timerClass, policy);
   const accuracy = checkBoundDirective(state, directives, "AccuracySec", policy.accuracy, "timer_accuracy_missing", "timer_accuracy_unsafe");
-  return { timerClass, accuracy, calendarPresent, monotonicPresent };
+  return { timerClass, accuracy };
 }
 
 function checkRestartEvidence(state, observation, shape, burst, interval, observedAt, toleranceSeconds) {
@@ -574,44 +665,60 @@ function checkWatchdogEvidence(state, observation, watchdogConfigured) {
   else addFinding(state, "watchdog_result_unknown");
 }
 
-function checkTimerEvidence(state, observation, declaration, timerClass, accuracy, observedAt, baseline) {
-  if (observation.timer === null) {
-    addFinding(state, "timer_evidence_missing");
+function checkTimerLastRun(state, last, observed, tolerance, maxAge) {
+  if (last === null) {
+    addFinding(state, "timer_last_run_missing", "warning");
     return;
   }
-  const timer = observation.timer;
-  const observed = Date.parse(observedAt);
+  if (last > observed + tolerance) addFinding(state, "timer_last_run_future");
+  if (last < observed - maxAge) addFinding(state, "timer_last_run_ancient");
+}
+
+function checkTimerNextRun(state, next, accuracy, observed, maxFuture, maxAge) {
+  if (next === null) {
+    addFinding(state, "timer_next_run_missing", "warning");
+    return;
+  }
+  if (next > observed + maxFuture) addFinding(state, "timer_next_run_future");
+  if (next < observed - maxAge) addFinding(state, "timer_next_run_ancient");
+  if (accuracy !== null && next + accuracy * 1000 < observed) addFinding(state, "timer_overdue");
+}
+
+function checkTimerTimestamps(state, timer, accuracy, observed, baseline) {
   const tolerance = baseline.observations.restart_window_tolerance_seconds * 1000;
   const maxAge = baseline.observations.timer_timestamp_max_age_seconds * 1000;
   const maxFuture = baseline.observations.timer_timestamp_max_future_seconds * 1000;
   const last = timer.last_run_at === null ? null : Date.parse(timer.last_run_at);
   const next = timer.next_run_at === null ? null : Date.parse(timer.next_run_at);
 
-  if (last === null) addFinding(state, "timer_last_run_missing", "warning");
-  else {
-    if (last > observed + tolerance) addFinding(state, "timer_last_run_future");
-    if (last < observed - maxAge) addFinding(state, "timer_last_run_ancient");
-  }
-  if (next === null) addFinding(state, "timer_next_run_missing", "warning");
-  else {
-    if (next > observed + maxFuture) addFinding(state, "timer_next_run_future");
-    if (next < observed - maxAge) addFinding(state, "timer_next_run_ancient");
-    if (accuracy !== null && next + accuracy * 1000 < observed) addFinding(state, "timer_overdue");
-  }
+  checkTimerLastRun(state, last, observed, tolerance, maxAge);
+  checkTimerNextRun(state, next, accuracy, observed, maxFuture, maxAge);
   if (last !== null && next !== null && next < last) addFinding(state, "timer_timestamp_contradictory");
-  if (timer.last_result !== "success" && timer.last_result !== "not-run") addFinding(state, "timer_last_result_unhealthy");
+}
 
+function checkTimerClassEvidence(state, timer, declaration, timerClass, timerPolicy) {
   if (timerClass === "calendar") {
-    if (baseline.workloads.timer.calendar.missed_runs_evidence === "count" && !Number.isSafeInteger(timer.missed_runs)) addFinding(state, "timer_missed_runs_evidence_missing");
+    if (timerPolicy.calendar.missed_runs_evidence === "count" && !Number.isSafeInteger(timer.missed_runs)) addFinding(state, "timer_missed_runs_evidence_missing");
     else if (Number.isSafeInteger(timer.missed_runs) && timer.missed_runs > 0) addFinding(state, "timer_missed_runs", "warning");
     if (timer.persistent !== true) addFinding(state, "timer_persistence_observation_mismatch");
     if (directiveValue(declaration.directives, "Persistent") !== true) addFinding(state, "timer_not_persistent");
   } else if (timerClass === "monotonic") {
-    if (baseline.workloads.timer.monotonic.missed_runs_evidence === "not-applicable" && timer.missed_runs !== null) addFinding(state, "timer_missed_runs_evidence_contradiction");
+    if (timerPolicy.monotonic.missed_runs_evidence === "not-applicable" && timer.missed_runs !== null) addFinding(state, "timer_missed_runs_evidence_contradiction");
     if (timer.persistent !== null) addFinding(state, "timer_persistence_evidence_contradiction");
   } else {
     addFinding(state, "timer_class_unresolved");
   }
+}
+
+function checkTimerEvidence(state, observation, declaration, timerClass, accuracy, observedAt, baseline) {
+  if (observation.timer === null) {
+    addFinding(state, "timer_evidence_missing");
+    return;
+  }
+  const timer = observation.timer;
+  checkTimerTimestamps(state, timer, accuracy, Date.parse(observedAt), baseline);
+  if (timer.last_result !== "success" && timer.last_result !== "not-run") addFinding(state, "timer_last_result_unhealthy");
+  checkTimerClassEvidence(state, timer, declaration, timerClass, baseline.workloads.timer);
 }
 
 function projectEvidence(observation) {
@@ -631,52 +738,84 @@ function projectEvidence(observation) {
   };
 }
 
+function isHealthyActiveState(shape, activeState) {
+  if (shape === "long-running") return activeState === "active";
+  if (shape === "oneshot") return ["active", "inactive"].includes(activeState);
+  if (shape === "timer") return activeState === "active";
+  return true;
+}
+
+function checkUnitResult(state, observation, shape) {
+  const healthyResult = observation.result.result === "success";
+  if (!healthyResult || (shape !== "unknown" && !isHealthyActiveState(shape, observation.result.active_state))) {
+    addFinding(state, "unit_result_unhealthy");
+  }
+}
+
+function checkOomEvidence(state, observation) {
+  if (observation.oom.result === "killed") addFinding(state, "oom_kill_observed");
+  if (observation.oom.result === "unknown") addFinding(state, "oom_result_unknown", "warning");
+}
+
 function checkObservedState(state, observation, shape, serviceState, timerState, declaration, observedAt, baseline) {
   if (!observation) {
     addFinding(state, "observation_missing");
     return;
   }
-  const healthyResult = observation.result.result === "success";
-  const healthyState = shape === "long-running" ? observation.result.active_state === "active" :
-    shape === "oneshot" ? ["active", "inactive"].includes(observation.result.active_state) :
-      shape === "timer" ? observation.result.active_state === "active" : true;
-  if (!healthyResult || (shape !== "unknown" && !healthyState)) addFinding(state, "unit_result_unhealthy");
-
+  checkUnitResult(state, observation, shape);
   if (shape !== "unknown") {
     checkRestartEvidence(state, observation, shape, serviceState?.burst ?? null, serviceState?.interval ?? null, observedAt, baseline.observations.restart_window_tolerance_seconds);
     checkWatchdogEvidence(state, observation, serviceState?.watchdogConfigured ?? false);
   }
-  if (observation.oom.result === "killed") addFinding(state, "oom_kill_observed");
-  if (observation.oom.result === "unknown") addFinding(state, "oom_result_unknown", "warning");
-
+  checkOomEvidence(state, observation);
   if (shape === "timer") checkTimerEvidence(state, observation, declaration, timerState?.timerClass ?? null, timerState?.accuracy ?? null, observedAt, baseline);
   else if (observation.timer !== null) addFinding(state, "timer_evidence_contradiction");
+}
+
+function evaluateFreshness(evaluatedAt, observedAt, freshnessPolicy) {
+  const observationAge = Date.parse(evaluatedAt) - Date.parse(observedAt);
+  const futureSkew = freshnessPolicy.future_skew_seconds * 1000;
+  let status = "fresh";
+  if (observationAge < -futureSkew) status = "future";
+  else if (observationAge > freshnessPolicy.max_age_seconds * 1000) status = "stale";
+  return { status, observationAge };
+}
+
+function resolveWorkloadShape(unit, declaration) {
+  if (unit.type === "timer") return "timer";
+  if (!declaration) return "unknown";
+  return declaration.directives.Type === "oneshot" ? "oneshot" : "long-running";
+}
+
+function auditUnit(unit, context) {
+  const { baseline, registry, declarations, observations, notifierEvidence, observedAt, freshnessStatus } = context;
+  const declaration = declarations.get(unit.key);
+  const observation = observations.get(unit.key);
+  const shape = resolveWorkloadShape(unit, declaration);
+  const state = stateFor(unit);
+  if (unit.scope === "system" && (notifierEvidence.get(unit.target_node_id) ?? "unknown") !== "available") addFinding(state, "failure_delivery_unavailable");
+  if (freshnessStatus === "stale") addFinding(state, "evidence_stale");
+  if (freshnessStatus === "future") addFinding(state, "evidence_future");
+  let serviceState = null;
+  let timerState = null;
+  if (!declaration) addFinding(state, "declaration_missing");
+  else if (shape === "timer") timerState = checkTimerDirectives(state, declaration, registry, baseline, declarations);
+  else serviceState = checkServiceDirectives(state, declaration, baseline.workloads[shape], shape, registry, baseline, declarations);
+  checkObservedState(state, observation, shape, serviceState, timerState, declaration, observedAt, baseline);
+  return { state, shape, timerState, observation };
 }
 
 function runAudit({ baseline, baselineDigest, registry, declarations, observationsRecord, observations, notifierEvidence, evaluatedAt, evaluatedAtSource }) {
   const findings = [];
   const globalFindingKeys = new Set();
   const unitOutputs = [];
-  const observationAge = Date.parse(evaluatedAt) - Date.parse(observationsRecord.observed_at);
-  const futureSkew = baseline.freshness.future_skew_seconds * 1000;
-  const freshnessStatus = observationAge < -futureSkew ? "future" : observationAge > baseline.freshness.max_age_seconds * 1000 ? "stale" : "fresh";
+  const { status: freshnessStatus, observationAge } = evaluateFreshness(evaluatedAt, observationsRecord.observed_at, baseline.freshness);
   if (freshnessStatus === "future") addGlobalFinding(findings, globalFindingKeys, "audit_time_in_future");
   if (freshnessStatus === "stale") addGlobalFinding(findings, globalFindingKeys, "audit_stale");
 
+  const context = { baseline, registry, declarations, observations, notifierEvidence, observedAt: observationsRecord.observed_at, freshnessStatus };
   for (const unit of registry.units.values()) {
-    const declaration = declarations.get(unit.key);
-    const observation = observations.get(unit.key);
-    const shape = unit.type === "timer" ? "timer" : !declaration ? "unknown" : declaration.directives.Type === "oneshot" ? "oneshot" : "long-running";
-    const state = stateFor(unit);
-    if (unit.scope === "system" && (notifierEvidence.get(unit.target_node_id) ?? "unknown") !== "available") addFinding(state, "failure_delivery_unavailable");
-    if (freshnessStatus === "stale") addFinding(state, "evidence_stale");
-    if (freshnessStatus === "future") addFinding(state, "evidence_future");
-    let serviceState = null;
-    let timerState = null;
-    if (!declaration) addFinding(state, "declaration_missing");
-    else if (shape === "timer") timerState = checkTimerDirectives(state, declaration, registry, baseline, declarations);
-    else serviceState = checkServiceDirectives(state, declaration, baseline.workloads[shape], shape, registry, baseline, declarations);
-    checkObservedState(state, observation, shape, serviceState, timerState, declaration, observationsRecord.observed_at, baseline);
+    const { state, shape, timerState, observation } = auditUnit(unit, context);
     const output = {
       target_node_id: unit.target_node_id,
       unit: unit.unit,
