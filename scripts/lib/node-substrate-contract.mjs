@@ -112,11 +112,7 @@ const resolveRef = (schema, ref) => {
     .reduce((value, raw) => value?.[raw.replaceAll("~1", "/").replaceAll("~0", "~")], schema);
 };
 
-// Refuse to validate against a schema using keywords this validator does not
-// implement; an unsupported keyword must fail loudly rather than no-op.
-export function checkSchema(schema, node = schema, at = "$") {
-  if (typeof node === "boolean") return;
-  if (!plain(node)) throw new Error(`schema node must be an object at ${at}`);
+const checkSchemaKeywords = (schema, node, at) => {
   for (const key of Object.keys(node)) {
     if (!SUPPORTED_KEYWORDS.has(key)) throw new Error(`unsupported JSON Schema keyword ${key} at ${at}`);
   }
@@ -125,47 +121,82 @@ export function checkSchema(schema, node = schema, at = "$") {
     throw new Error(`unsupported type at ${at}`);
   }
   if (node.format !== undefined && node.format !== "date-time") throw new Error(`unsupported format at ${at}`);
+};
+
+const checkSchemaChildren = (schema, node, at) => {
   for (const [key, child] of Object.entries(node.properties ?? {})) checkSchema(schema, child, `${at}.properties.${key}`);
   for (const [key, child] of Object.entries(node.$defs ?? {})) checkSchema(schema, child, `${at}.$defs.${key}`);
   if (node.items) checkSchema(schema, node.items, `${at}.items`);
   for (const [index, child] of (node.oneOf ?? []).entries()) checkSchema(schema, child, `${at}.oneOf[${index}]`);
+};
+
+// Refuse to validate against a schema using keywords this validator does not
+// implement; an unsupported keyword must fail loudly rather than no-op.
+export function checkSchema(schema, node = schema, at = "$") {
+  if (typeof node === "boolean") return;
+  if (!plain(node)) throw new Error(`schema node must be an object at ${at}`);
+  checkSchemaKeywords(schema, node, at);
+  checkSchemaChildren(schema, node, at);
 }
+
+const schemaOneOfErrors = (schema, value, oneOf, at) => {
+  const attempts = oneOf.map((child) => schemaErrors(schema, value, child, at));
+  return attempts.filter((errors) => errors.length === 0).length === 1
+    ? []
+    : [`${at}: expected exactly one branch (${attempts.flat().join("; ")})`];
+};
+
+const schemaScalarErrors = (node, value, at) => {
+  const errors = [];
+  if (Object.hasOwn(node, "const") && canonicalJson(value) !== canonicalJson(node.const)) errors.push(`${at}: const mismatch`);
+  if (node.enum && !node.enum.some((candidate) => canonicalJson(candidate) === canonicalJson(value))) errors.push(`${at}: enum mismatch`);
+  return errors;
+};
+
+const schemaStringErrors = (node, value, at) => {
+  const errors = [];
+  if (node.minLength !== undefined && value.length < node.minLength) errors.push(`${at}: minLength`);
+  if (node.pattern && !new RegExp(node.pattern).test(value)) errors.push(`${at}: pattern`);
+  if (node.format === "date-time" && !UTC_SHAPE.test(value)) errors.push(`${at}: date-time`);
+  return errors;
+};
+
+const schemaArrayErrors = (schema, node, value, at) => {
+  const errors = [];
+  if (node.minItems !== undefined && value.length < node.minItems) errors.push(`${at}: minItems`);
+  if (node.uniqueItems && new Set(value.map(canonicalJson)).size !== value.length) errors.push(`${at}: duplicate items`);
+  if (node.items) value.forEach((item, index) => errors.push(...schemaErrors(schema, item, node.items, `${at}[${index}]`)));
+  return errors;
+};
+
+const schemaObjectErrors = (schema, node, value, at) => {
+  const errors = [];
+  for (const field of node.required ?? []) if (!Object.hasOwn(value, field)) errors.push(`${at}.${field}: required`);
+  for (const [field, child] of Object.entries(node.properties ?? {})) {
+    if (Object.hasOwn(value, field)) errors.push(...schemaErrors(schema, value[field], child, `${at}.${field}`));
+  }
+  if (node.additionalProperties === false) {
+    for (const field of Object.keys(value)) {
+      if (!Object.hasOwn(node.properties ?? {}, field)) errors.push(`${at}.${field}: additional property`);
+    }
+  }
+  return errors;
+};
+
+const schemaValueErrors = (schema, node, value, at) => {
+  if (typeof value === "string") return schemaStringErrors(node, value, at);
+  if (typeof value === "number") return node.minimum !== undefined && value < node.minimum ? [`${at}: minimum`] : [];
+  if (Array.isArray(value)) return schemaArrayErrors(schema, node, value, at);
+  if (plain(value)) return schemaObjectErrors(schema, node, value, at);
+  return [];
+};
 
 export function schemaErrors(schema, value, node = schema, at = "$") {
   if (node === true) return [];
   if (node === false) return [`${at}: forbidden`];
   if (node.$ref) return schemaErrors(schema, value, resolveRef(schema, node.$ref), at);
-  if (node.oneOf) {
-    const attempts = node.oneOf.map((child) => schemaErrors(schema, value, child, at));
-    return attempts.filter((errors) => errors.length === 0).length === 1
-      ? []
-      : [`${at}: expected exactly one branch (${attempts.flat().join("; ")})`];
-  }
-  const errors = [];
-  if (Object.hasOwn(node, "const") && canonicalJson(value) !== canonicalJson(node.const)) errors.push(`${at}: const mismatch`);
-  if (node.enum && !node.enum.some((candidate) => canonicalJson(candidate) === canonicalJson(value))) errors.push(`${at}: enum mismatch`);
+  if (node.oneOf) return schemaOneOfErrors(schema, value, node.oneOf, at);
+  const errors = schemaScalarErrors(node, value, at);
   if (node.type && !typeMatches(node.type, value)) return [...errors, `${at}: expected ${node.type}`];
-  if (typeof value === "string") {
-    if (node.minLength !== undefined && value.length < node.minLength) errors.push(`${at}: minLength`);
-    if (node.pattern && !new RegExp(node.pattern).test(value)) errors.push(`${at}: pattern`);
-    if (node.format === "date-time" && !UTC_SHAPE.test(value)) errors.push(`${at}: date-time`);
-  }
-  if (typeof value === "number" && node.minimum !== undefined && value < node.minimum) errors.push(`${at}: minimum`);
-  if (Array.isArray(value)) {
-    if (node.minItems !== undefined && value.length < node.minItems) errors.push(`${at}: minItems`);
-    if (node.uniqueItems && new Set(value.map(canonicalJson)).size !== value.length) errors.push(`${at}: duplicate items`);
-    if (node.items) value.forEach((item, index) => errors.push(...schemaErrors(schema, item, node.items, `${at}[${index}]`)));
-  }
-  if (plain(value)) {
-    for (const field of node.required ?? []) if (!Object.hasOwn(value, field)) errors.push(`${at}.${field}: required`);
-    for (const [field, child] of Object.entries(node.properties ?? {})) {
-      if (Object.hasOwn(value, field)) errors.push(...schemaErrors(schema, value[field], child, `${at}.${field}`));
-    }
-    if (node.additionalProperties === false) {
-      for (const field of Object.keys(value)) {
-        if (!Object.hasOwn(node.properties ?? {}, field)) errors.push(`${at}.${field}: additional property`);
-      }
-    }
-  }
-  return errors;
+  return [...errors, ...schemaValueErrors(schema, node, value, at)];
 }
