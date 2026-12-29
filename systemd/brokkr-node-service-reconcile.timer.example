@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodically reconcile active Node.js services after unattended upgrades (example)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+AccuracySec=1min
+Persistent=false
+Unit=brokkr-node-service-reconcile.service
+
+[Install]
+WantedBy=timers.target
