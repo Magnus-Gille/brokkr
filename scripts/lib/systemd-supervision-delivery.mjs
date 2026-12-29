@@ -75,25 +75,34 @@ export function readProtectedConfig(env = process.env) {
   return undefined;
 }
 
-export function validateConfig(config) {
+function assertConfigEnvelope(config) {
   const common = ["kind", "schema_version", "enabled"];
-  if (!exact(config, config?.enabled === true ? [...common, "endpoint", "bearer_token"] : common) ||
+  const expectedKeys = config?.enabled === true ? [...common, "endpoint", "bearer_token"] : common;
+  if (!exact(config, expectedKeys) ||
       config.kind !== "brokkr-systemd-supervision-delivery-config" ||
       config.schema_version !== "v1" || typeof config.enabled !== "boolean") {
     fail("config_invalid");
   }
+}
+
+function validateEndpointUrl(rawEndpoint) {
+  let endpoint;
+  try { endpoint = new URL(rawEndpoint); } catch { fail("config_invalid"); }
+  if (endpoint.protocol !== "https:" || endpoint.username !== "" || endpoint.password !== "" ||
+      endpoint.pathname !== ENDPOINT_PATH || endpoint.search !== "" || endpoint.hash !== "" ||
+      endpoint.href !== rawEndpoint) {
+    fail("endpoint_invalid");
+  }
+}
+
+export function validateConfig(config) {
+  assertConfigEnvelope(config);
   if (!config.enabled) return { enabled: false };
   if (typeof config.endpoint !== "string" || typeof config.bearer_token !== "string" ||
       !TOKEN.test(config.bearer_token)) {
     fail("config_invalid");
   }
-  let endpoint;
-  try { endpoint = new URL(config.endpoint); } catch { fail("config_invalid"); }
-  if (endpoint.protocol !== "https:" || endpoint.username !== "" || endpoint.password !== "" ||
-      endpoint.pathname !== ENDPOINT_PATH || endpoint.search !== "" || endpoint.hash !== "" ||
-      endpoint.href !== config.endpoint) {
-    fail("endpoint_invalid");
-  }
+  validateEndpointUrl(config.endpoint);
   return { enabled: true, endpoint: config.endpoint, bearerToken: config.bearer_token };
 }
 
