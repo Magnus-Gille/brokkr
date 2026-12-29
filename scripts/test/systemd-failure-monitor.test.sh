@@ -180,7 +180,7 @@ printf 'alpha.service\n' >"$FAILED_UNITS"
 run --sweep
 check "stale lock path from a crashed predecessor does not suppress reporting" '[[ "$RC" -eq 0 && "$OUT" == *"new failure: alpha.service"* ]]'
 check "initial failure writes durable dedup state" 'grep -qx "alpha.service" "$TMP/state/systemd-failures/failed-units"'
-check "failure panel is pushed through Heimdall with failing state" 'python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"] == "systemd-failures" and d["body"]["state"] == "fail" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
+check "failure panel is pushed through Heimdall with per-host panel key and failing state" 'python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"].startswith("systemd-failures-") and len(d["body"]["panel"]) > len("systemd-failures-") and d["body"]["label"].startswith("Systemd Unit Failures (") and d["body"]["state"] == "fail" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
 check "failure panel keeps its delivery stamp separate from hardware health" '[[ -s "$TMP/state/systemd-failures-last-push-success" && ! -e "$TMP/state/last-push-success" ]]'
 check "new failure sends one operator notification" '[[ "$(wc -l < "$CALLS" | tr -d " ")" -eq 1 ]]'
 
@@ -483,6 +483,32 @@ export MOCK_UNIT_STATE=failed
 run --unit "$SELF_SWEEP"
 check "--unit for the sweep unit is ignored" '[[ "$RC" -eq 0 && "$OUT" == *"ignoring the sweep"* ]] && ! grep -Fqx "$SELF_SWEEP" "$TMP/state/systemd-failures/failed-units"'
 : >"$FAILED_UNITS"
+
+# Per-host panel scoping regressions (BROKKR-200): distinct nodes never collide,
+# FQDN/uppercase/non-ASCII sanitize cleanly under LC_ALL=C, exact 40-char boundary
+# passes, and empty/symbol-only/oversized names fail closed (exit 2) before push.
+: >"$TMP/state/systemd-failures/failed-units"
+BROKKR_SYSTEMD_FAILURES_NODE="Node_Alpha.example.invalid" run --sweep
+check "FQDN and uppercase node name sanitize to systemd-failures-node-alpha" '[[ "$RC" -eq 0 ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"] == "systemd-failures-node-alpha" and d["body"]["label"] == "Systemd Unit Failures (node-alpha)"'\'' "$REQUEST"'
+
+BROKKR_SYSTEMD_FAILURES_NODE="node-beta" run --sweep
+check "second node emits distinct systemd-failures-node-beta panel" '[[ "$RC" -eq 0 ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"] == "systemd-failures-node-beta" and d["body"]["label"] == "Systemd Unit Failures (node-beta)"'\'' "$REQUEST"'
+
+BROKKR_SYSTEMD_FAILURES_NODE="Nöd_PI.example.invalid" run --sweep
+check "non-ASCII and uppercase I sanitize cleanly under LC_ALL=C" '[[ "$RC" -eq 0 ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"] == "systemd-failures-n-d-pi"'\'' "$REQUEST"'
+
+BROKKR_SYSTEMD_FAILURES_NODE="abcdefghijklmnopqrstuvwxyz0123456789abcd" run --sweep
+check "exact 40-character node name is accepted" '[[ "$RC" -eq 0 ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"] == "systemd-failures-abcdefghijklmnopqrstuvwxyz0123456789abcd"'\'' "$REQUEST"'
+
+rm -f "$REQUEST"
+BROKKR_SYSTEMD_FAILURES_NODE="" run --sweep
+check "explicit empty node name fails closed (exit 2) without pushing" '[[ "$RC" -eq 2 && ! -e "$REQUEST" ]]'
+
+BROKKR_SYSTEMD_FAILURES_NODE="---" run --sweep
+check "symbol-only node name fails closed (exit 2) without pushing" '[[ "$RC" -eq 2 && ! -e "$REQUEST" ]]'
+
+BROKKR_SYSTEMD_FAILURES_NODE="abcdefghijklmnopqrstuvwxyz0123456789abcde" run --sweep
+check "node name longer than 40 chars fails closed (exit 2) without pushing" '[[ "$RC" -eq 2 && ! -e "$REQUEST" ]]'
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"

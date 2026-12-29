@@ -45,6 +45,24 @@ if [ -z "${HEIMDALL_HUB_URL:-}" ] || [ -z "${HEIMDALL_FLEET_TOKEN:-}" ]; then
   exit 2
 fi
 
+# One Heimdall panel per node: a shared panel would let the last node to push
+# hide another node's failed systemd units (BROKKR-200). Derive once at startup
+# before touching state or systemctl, and fail closed on empty/oversized names.
+NODE_RAW="${BROKKR_SYSTEMD_FAILURES_NODE-$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)}"
+NODE="$(
+  LC_ALL=C
+  export LC_ALL
+  printf '%s\n' "${NODE_RAW%%.*}" \
+    | tr '[:upper:]' '[:lower:]' \
+    | tr -c 'a-z0-9-' '-' \
+    | tr -s '-' \
+    | sed 's/^-*//; s/-*$//'
+)"
+if [ -z "$NODE" ] || [ "${#NODE}" -gt 40 ]; then
+  echo "brokkr systemd failure monitor: invalid or oversized node name for Heimdall panel (set BROKKR_SYSTEMD_FAILURES_NODE, max 40 chars)" >&2
+  exit 2
+fi
+
 STATE_ROOT="${BROKKR_STATE_DIR:-${HOME:-/var/lib/brokkr}/.local/state/brokkr}"
 STATE_DIR="$STATE_ROOT/systemd-failures"
 umask 077
@@ -273,8 +291,8 @@ fi
 mv "$TMP_SNAPSHOT" "$SNAPSHOT"
 
 push_snapshot() {
-  BROKKR_HEIMDALL_PANEL=systemd-failures \
-    BROKKR_HEIMDALL_LABEL='Systemd Unit Failures' \
+  BROKKR_HEIMDALL_PANEL="systemd-failures-$NODE" \
+    BROKKR_HEIMDALL_LABEL="Systemd Unit Failures ($NODE)" \
     BROKKR_HEIMDALL_STAMP_PREFIX='systemd-failures-' \
     "$HERE/heimdall/push.sh" "$SNAPSHOT"
 }
