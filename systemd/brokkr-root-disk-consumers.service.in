@@ -1,0 +1,15 @@
+[Unit]
+Description=Brokkr weekly read-only root disk top-consumers and 7-day growth report
+Documentation=https://github.com/Magnus-Gille/brokkr/blob/main/docs/root-disk-collector.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadWritePaths=/var/lib/brokkr/root-disk
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ExecStart=/usr/bin/python3 @RELEASE_DIR@/scripts/root-disk-collector.py consumers --root / --max-depth 3 --top 20 --state-dir /var/lib/brokkr/root-disk --out-json /var/lib/brokkr/root-disk/consumers-latest.json --update-baseline
+TimeoutStartSec=300
