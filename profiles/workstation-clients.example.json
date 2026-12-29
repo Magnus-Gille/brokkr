@@ -1,0 +1,13 @@
+{
+  "schema_version": "v1",
+  "clients": [
+    {
+      "id": "example-cli",
+      "package": "@example/cli",
+      "expected_source": "https://registry.npmjs.org",
+      "host": "workstation.example",
+      "upgrade_command": "npm install -g @example/cli@latest",
+      "rollback_pin_template": "npm install -g @example/cli@{installed}"
+    }
+  ]
+}
