@@ -1,0 +1,20 @@
+[Unit]
+Description=Brokkr bounded Node.js service reconciler (example)
+Documentation=https://github.com/Magnus-Gille/brokkr/blob/main/docs/node-service-reconcile.md
+After=network.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Default is --dry-run (read-only). Switch to --apply only after verifying dry-run output.
+ExecStart=/opt/brokkr/scripts/node-service-reconcile.sh \
+  --dry-run \
+  --unit memory-store.service \
+  --unit app-api.service \
+  --unit worker.service \
+  --blackout worker.service=23:30-01:00 \
+  --health memory-store.service=http://127.0.0.1:8080/health \
+  --health app-api.service=http://127.0.0.1:8081/health \
+  --health-timeout-sec 15 \
+  --log-file /var/log/brokkr/node-service-reconcile.jsonl
+TimeoutStartSec=180
