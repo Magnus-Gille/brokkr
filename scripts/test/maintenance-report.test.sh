@@ -834,5 +834,44 @@ check "BROKKR_OBSERVE_NODES flags unmatched node" \
 check "BROKKR_OBSERVE_NODES flags invalid entry" \
   out_has "BROKKR_OBSERVE_NODES has an invalid entry"
 
+# ── Node.js version & outdated reporting (BROKKR-198) ────────────────────────
+set_probe other-host
+run_os
+check "node: omitted NODE_* keys omit node= from console" not out_has "  node="
+check "node: omitted NODE_* keys omit node= from Munin status" not status_has "node="
+
+set_probe other-host $'NODE_VER=v22.14.0\nNODE_PENDING=0\n'
+run_os
+check "node: current version included in console" out_has "  node=v22.14.0"
+check "node: current version included in Munin status" status_has ", node=v22.14.0"
+
+set_probe other-host $'NODE_VER=v20.18.1\nNODE_PENDING=1\nNODE_CAND=20.19.0-1nodesource1\n'
+run_os
+check "node: pending update with candidate shown in console" out_has "  node=v20.18.1(update:20.19.0-1nodesource1)"
+check "node: pending update with candidate shown in Munin" status_has ", node=v20.18.1(update:20.19.0-1nodesource1)"
+
+set_probe other-host $'NODE_VER=v20.18.1\nNODE_PENDING=1\n'
+run_os
+check "node: pending update without candidate degrades to update:pending" status_has ", node=v20.18.1(update:pending)"
+
+set_probe other-host $'NODE_VER=unknown\nNODE_PENDING=1\nNODE_CAND=22.15.0-1nodesource1\n'
+run_os
+check "node: broken node binary preserves unknown + pending candidate" status_has ", node=unknown(update:22.15.0-1nodesource1)"
+
+set_probe other-host $'NODE_VER=absent\nNODE_PENDING=0\n'
+run_os
+check "node: absent recorded as node=absent" status_has ", node=absent"
+
+set_probe other-host $'NODE_VER=$(id)\nNODE_PENDING=yes\nNODE_CAND=1;rm\n'
+run_os
+check "node: hostile NODE_VER not echoed to console" not out_has '$(id)'
+check "node: hostile NODE_CAND not echoed to console" not out_has "1;rm"
+check "node: hostile NODE_VER omitted from Munin status" not status_has "node="
+
+set_probe other-host $'NODE_VER=v22.14.0\nNODE_PENDING=1\nNODE_CAND=1;rm\n'
+run_os
+check "node: hostile candidate falls back to update:pending" status_has ", node=v22.14.0(update:pending)"
+check "node: hostile candidate text not echoed" not out_has "1;rm"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

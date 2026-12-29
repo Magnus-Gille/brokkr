@@ -606,6 +606,67 @@ check "journal: no stat: JOURNAL_PENDING empty (unknown, not no)" '[[ "$JRC" -eq
 jprobe "$rp" "$PBIN:$TMP/jbin-nosa"
 check "journal: no systemctl or systemd-analyze: JOURNAL_PENDING empty" '[[ "$JRC" -eq 0 && -z "$(val JOURNAL_PENDING)" ]] && grep -q "^JOURNAL_PENDING=" <<<"$BLOB"'
 
+# ── Node.js version & pending apt upgrade (BROKKR-198) ───────────────────────
+NBIN="$TMP/nbin"
+mkdir -p "$NBIN"
+cat >"$NBIN/node" <<'EOF'
+#!/bin/sh
+printf '%b\n' "${MOCK_NODE_V-v22.14.0}"
+EOF
+cat >"$NBIN/apt-cache" <<'EOF'
+#!/bin/sh
+printf '%b\n' "${MOCK_APT_POLICY:-}"
+EOF
+cat >"$NBIN/apt-get" <<'EOF'
+#!/bin/sh
+printf '%b\n' "${MOCK_APT_SIM:-}"
+EOF
+chmod +x "$NBIN/node" "$NBIN/apt-cache" "$NBIN/apt-get"
+
+nprobe() {
+  local extra_path="$1"
+  shift
+  BLOB="$(env -i PATH="$extra_path" MOCK_UNAME_R=6.12.48+deb13-amd64 BROKKR_PROBE_ROOT="$TMP/root-empty" "$@" /bin/sh -c "$(cat "$PROBE")" 2>/dev/null)"
+  NRC=$?
+}
+mkdir -p "$TMP/root-empty"
+
+nprobe "$PBIN"
+check "node probe: absent node emits NODE_VER=absent, NODE_PENDING=0" '[[ "$NRC" -eq 0 && "$(val NODE_VER)" == absent && "$(val NODE_PENDING)" == 0 && -z "$(val NODE_CAND)" ]] && only_pairs'
+
+nprobe "$NBIN:$PBIN" MOCK_NODE_V="v22.14.0" MOCK_APT_POLICY="nodejs:\n  Installed: 22.14.0-1nodesource1\n  Candidate: 22.14.0-1nodesource1"
+check "node probe: up-to-date apt-cache policy emits NODE_PENDING=0" '[[ "$NRC" -eq 0 && "$(val NODE_VER)" == v22.14.0 && "$(val NODE_PENDING)" == 0 && -z "$(val NODE_CAND)" ]] && only_pairs'
+
+nprobe "$NBIN:$PBIN" MOCK_NODE_V="v20.18.1" MOCK_APT_POLICY="nodejs:\n  Installed: 20.18.1-1nodesource1\n  Candidate: 20.19.0-1nodesource1"
+check "node probe: newer Candidate emits NODE_PENDING=1 and NODE_CAND" '[[ "$NRC" -eq 0 && "$(val NODE_VER)" == v20.18.1 && "$(val NODE_PENDING)" == 1 && "$(val NODE_CAND)" == "20.19.0-1nodesource1" ]] && only_pairs'
+
+nprobe "$NBIN:$PBIN" MOCK_NODE_V="v22.14.0" MOCK_APT_POLICY="nodejs:\n  Installed: (none)\n  Candidate: 22.15.0-1nodesource1" MOCK_APT_SIM="Inst nodejs [22.14.0] (22.15.0 NodeSource)"
+check "node probe: Installed (none) does not report pending or fall back" '[[ "$NRC" -eq 0 && "$(val NODE_PENDING)" == 0 && -z "$(val NODE_CAND)" ]] && only_pairs'
+
+nprobe "$NBIN:$PBIN" MOCK_NODE_V="v20.18.1" MOCK_APT_POLICY="" MOCK_APT_SIM="Inst nodejs-doc [20.18.1] (20.19.0 Debian)\nInst nodejs [20.18.1-1] (20.19.0-1 Debian)"
+check "node probe: empty apt-cache falls back to apt-get -s upgrade matching exact nodejs" '[[ "$NRC" -eq 0 && "$(val NODE_PENDING)" == 1 && "$(val NODE_CAND)" == "20.19.0-1" ]] && only_pairs'
+
+nprobe "$NBIN:$PBIN" MOCK_NODE_V="v20.18.1" MOCK_APT_POLICY="" MOCK_APT_SIM="Inst nodejs-doc [20.18.1] (20.19.0 Debian)"
+check "node probe: apt-get fallback ignores nodejs-doc" '[[ "$NRC" -eq 0 && "$(val NODE_PENDING)" == 0 && -z "$(val NODE_CAND)" ]] && only_pairs'
+
+nprobe "$NBIN:$PBIN" MOCK_NODE_V="" MOCK_APT_POLICY="nodejs:\n  Installed: 22.14.0-1nodesource1\n  Candidate: 22.15.0-1nodesource1"
+check "node probe: broken node binary emits NODE_VER=unknown and preserves pending upgrade" '[[ "$NRC" -eq 0 && "$(val NODE_VER)" == unknown && "$(val NODE_PENDING)" == 1 && "$(val NODE_CAND)" == "22.15.0-1nodesource1" ]] && only_pairs'
+
+DBIN="$TMP/nbin-dpkg"
+mkdir -p "$DBIN"
+cat >"$DBIN/dpkg" <<'EOF'
+#!/bin/sh
+# Mock dpkg --compare-versions <cand> gt <inst> controlled by MOCK_DPKG_GT=1|0
+[ "$1" = "--compare-versions" ] && [ "$3" = "gt" ] && [ "${MOCK_DPKG_GT:-0}" = "1" ]
+EOF
+chmod +x "$DBIN/dpkg"
+
+nprobe "$DBIN:$NBIN:$PBIN" MOCK_NODE_V="v22.14.0" MOCK_DPKG_GT=1 MOCK_APT_POLICY="nodejs:\n  Installed: 22.14.0~rc1-1\n  Candidate: 22.14.0-1"
+check "node probe: dpkg --compare-versions gt emits NODE_PENDING=1" '[[ "$NRC" -eq 0 && "$(val NODE_PENDING)" == 1 && "$(val NODE_CAND)" == "22.14.0-1" ]] && only_pairs'
+
+nprobe "$DBIN:$NBIN:$PBIN" MOCK_NODE_V="v22.15.0" MOCK_DPKG_GT=0 MOCK_APT_POLICY="nodejs:\n  Installed: 22.15.0-1\n  Candidate: 22.14.0-1"
+check "node probe: Installed > Candidate does not report downgrade as pending" '[[ "$NRC" -eq 0 && "$(val NODE_PENDING)" == 0 && -z "$(val NODE_CAND)" ]] && only_pairs'
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" -eq 0 ]]

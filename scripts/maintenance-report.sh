@@ -484,6 +484,44 @@ elif command -v nvbootctrl >/dev/null 2>&1; then
 fi
 echo "FW_MECH=$FW_MECH"; echo "FW_STATUS=$FW_STATUS"; echo "FW_PENDING=${FW_PENDING:-0}"
 echo "FW_CUR=$FW_CUR"; echo "FW_LAT=$FW_LAT"; echo "FW_DETAIL=$FW_DETAIL"
+
+# ── Node.js version & pending apt upgrade (BROKKR-198, DETECT+REPORT only) ───
+NODE_VER=absent; NODE_PENDING=0; NODE_CAND=
+if command -v node >/dev/null 2>&1; then
+  NODE_RAW=$(node -v 2>/dev/null | head -n 1 | tr -d '\r' || true)
+  NODE_VER=${NODE_RAW:-unknown}
+  NODE_INST=; NODE_CAND_RAW=
+  if command -v apt-cache >/dev/null 2>&1; then
+    NODE_CFG=$(LC_ALL=C apt-cache policy nodejs 2>/dev/null | awk '
+      inst == "" && /^[ \t]*Installed:/ { sub(/^[ \t]*Installed:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); inst = $0 }
+      cand == "" && /^[ \t]*Candidate:/ { sub(/^[ \t]*Candidate:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); cand = $0 }
+      END { printf "I=%s\nC=%s\n", inst, cand }' || true)
+    NODE_INST=$(printf '%s\n' "$NODE_CFG" | sed -n 's/^I=//p')
+    NODE_CAND_RAW=$(printf '%s\n' "$NODE_CFG" | sed -n 's/^C=//p')
+  fi
+  if [ -n "$NODE_INST" ] && [ -n "$NODE_CAND_RAW" ]; then
+    if [ "$NODE_INST" != "(none)" ] && [ "$NODE_CAND_RAW" != "(none)" ]; then
+      if command -v dpkg >/dev/null 2>&1; then
+        if dpkg --compare-versions "$NODE_CAND_RAW" gt "$NODE_INST" 2>/dev/null; then
+          NODE_PENDING=1; NODE_CAND=$NODE_CAND_RAW
+        fi
+      elif [ "$NODE_CAND_RAW" != "$NODE_INST" ] &&
+           [ "$(printf '%s\n%s\n' "$NODE_INST" "$NODE_CAND_RAW" | sort -V | tail -n 1)" = "$NODE_CAND_RAW" ]; then
+        NODE_PENDING=1; NODE_CAND=$NODE_CAND_RAW
+      fi
+    fi
+  elif [ -z "$NODE_INST" ] && [ -z "$NODE_CAND_RAW" ] && command -v apt-get >/dev/null 2>&1; then
+    NODE_CAND_RAW=$(LC_ALL=C apt-get -s upgrade 2>/dev/null | awk '
+      /^Inst nodejs / { if (match($0, /\([^ )]+/)) { print substr($0, RSTART + 1, RLENGTH - 1); exit } }' || true)
+    if [ -n "$NODE_CAND_RAW" ]; then
+      NODE_PENDING=1; NODE_CAND=$NODE_CAND_RAW
+    fi
+  fi
+fi
+printf 'NODE_VER=%s\nNODE_PENDING=%s\n' "$NODE_VER" "$NODE_PENDING"
+if [ "$NODE_PENDING" = 1 ] && [ -n "$NODE_CAND" ]; then
+  printf 'NODE_CAND=%s\n' "$NODE_CAND"
+fi
 PROBE
 }
 
@@ -799,6 +837,32 @@ run_os() {
     [[ "$gr_unrec" == 1 ]] || gr_unrec=0
     [[ "$gr_latched" == 1 ]] || gr_latched=0
 
+    # Node.js version (optional — older brokkr-observe forced-command probes may omit NODE_*).
+    # Treat values as untrusted text from the host; omit node=... from summary when omitted or invalid.
+    local node_ver node_pending node_cand node_desc=""
+    local node_ver_re='^v?[0-9]+(\.[0-9]+){1,2}([+-][A-Za-z0-9._-]+)?$'
+    local node_cand_re='^[0-9][0-9A-Za-z.+~:-]*$'
+    node_ver=$(grep -m1 '^NODE_VER=' <<<"$blob" | cut -d= -f2- || true)
+    node_pending=$(grep -m1 '^NODE_PENDING=' <<<"$blob" | cut -d= -f2- || true)
+    node_cand=$(grep -m1 '^NODE_CAND=' <<<"$blob" | cut -d= -f2- || true)
+    [[ "$node_pending" == 1 ]] || node_pending=0
+    case "$node_ver" in
+      ''|absent|unknown) ;;
+      *) [[ ${#node_ver} -le 64 && "$node_ver" =~ $node_ver_re ]] || node_ver="" ;;
+    esac
+    if [[ -n "$node_cand" ]]; then
+      [[ ${#node_cand} -le 64 && "$node_cand" =~ $node_cand_re ]] || node_cand=""
+    fi
+    if [[ -n "$node_ver" ]]; then
+      if [[ "$node_ver" == absent ]]; then
+        node_desc="absent"
+      elif [[ "$node_pending" == 1 ]]; then
+        node_desc="${node_ver}(update:${node_cand:-pending})"
+      else
+        node_desc="$node_ver"
+      fi
+    fi
+
     # Human-readable description of what firmware update is pending (mechanism
     # dependent: Pi EEPROM reports a current→latest date pair, fwupd reports
     # device->version names).
@@ -846,8 +910,9 @@ run_os() {
       gr_desc="$gr_state"
     fi
     printf "  guarded_reboot=%s\n" "$gr_desc"
+    if [[ -n "$node_desc" ]]; then printf "  node=%s\n" "$node_desc"; fi
 
-    local line="  $short: security_pending=$sec, all_pending=$all, reboot=$rr, disk=${disk}%, journal=$j_desc, uu_installed=$uu, kernel=$kern, firmware=$fw_mech:$fw_status${fw_desc:+ ($fw_desc)}, guarded_reboot=$gr_desc"
+    local line="  $short: security_pending=$sec, all_pending=$all, reboot=$rr, disk=${disk}%, journal=$j_desc, uu_installed=$uu, kernel=$kern, firmware=$fw_mech:$fw_status${fw_desc:+ ($fw_desc)}, guarded_reboot=$gr_desc${node_desc:+, node=$node_desc}"
     summary+=$'\n'"$line"
 
     # Per-host Munin state
