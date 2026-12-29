@@ -74,32 +74,49 @@ function sortedUnique(values) {
   return new Set(sorted).size === sorted.length ? sorted : null;
 }
 
+function validateBindingRoles(binding, roleCounts) {
+  const roles = sortedUnique(binding.roles);
+  const managedTags = sortedUnique(binding.managed_tags);
+  if (!roles || !managedTags) fail("bindings_invalid");
+  for (const role of roles) {
+    if (!USER_ROLES.has(role) && !ROLE_TAG.has(role)) fail("bindings_invalid");
+    roleCounts.set(role, (roleCounts.get(role) ?? 0) + 1);
+  }
+  const expectedTags = roles.filter((role) => ROLE_TAG.has(role)).map((role) => ROLE_TAG.get(role)).sort();
+  if (canonical(managedTags) !== canonical(expectedTags)) fail("bindings_invalid");
+  return { roles, managedTags };
+}
+
+function validateUserBinding(binding, roles, managedTags, addresses) {
+  if (binding.identity_kind !== "user" || roles.length !== 1 || managedTags.length !== 0) fail("bindings_invalid");
+  if (typeof binding.observed_user !== "string" || !binding.observed_user) fail("bindings_invalid");
+  if (typeof binding.address !== "string" || net.isIP(binding.address) === 0 || addresses.has(binding.address)) fail("bindings_invalid");
+  addresses.add(binding.address);
+}
+
+function validateBindingIdentity(binding, roles, managedTags, addresses) {
+  const userRoles = roles.filter((role) => USER_ROLES.has(role));
+  if (userRoles.length > 0) {
+    validateUserBinding(binding, roles, managedTags, addresses);
+  } else if (binding.identity_kind !== "tagged" || binding.address !== undefined || binding.observed_user !== undefined) {
+    fail("bindings_invalid");
+  }
+}
+
+function validateSingleBinding(binding, ids, addresses, roleCounts) {
+  if (!binding || typeof binding.stable_id !== "string" || !binding.stable_id || ids.has(binding.stable_id)) fail("bindings_invalid");
+  ids.add(binding.stable_id);
+  const { roles, managedTags } = validateBindingRoles(binding, roleCounts);
+  validateBindingIdentity(binding, roles, managedTags, addresses);
+}
+
 function validateBindings(manifest) {
   if (manifest?.schema_version !== "v1" || !Array.isArray(manifest.bindings)) fail("bindings_invalid");
   const ids = new Set();
   const addresses = new Set();
   const roleCounts = new Map();
   for (const binding of manifest.bindings) {
-    if (!binding || typeof binding.stable_id !== "string" || !binding.stable_id || ids.has(binding.stable_id)) fail("bindings_invalid");
-    ids.add(binding.stable_id);
-    const roles = sortedUnique(binding.roles);
-    const managedTags = sortedUnique(binding.managed_tags);
-    if (!roles || !managedTags) fail("bindings_invalid");
-    for (const role of roles) {
-      if (!USER_ROLES.has(role) && !ROLE_TAG.has(role)) fail("bindings_invalid");
-      roleCounts.set(role, (roleCounts.get(role) ?? 0) + 1);
-    }
-    const expectedTags = roles.filter((role) => ROLE_TAG.has(role)).map((role) => ROLE_TAG.get(role)).sort();
-    if (canonical(managedTags) !== canonical(expectedTags)) fail("bindings_invalid");
-    const userRoles = roles.filter((role) => USER_ROLES.has(role));
-    if (userRoles.length > 0) {
-      if (binding.identity_kind !== "user" || roles.length !== 1 || managedTags.length !== 0) fail("bindings_invalid");
-      if (typeof binding.observed_user !== "string" || !binding.observed_user) fail("bindings_invalid");
-      if (typeof binding.address !== "string" || net.isIP(binding.address) === 0 || addresses.has(binding.address)) fail("bindings_invalid");
-      addresses.add(binding.address);
-    } else if (binding.identity_kind !== "tagged" || binding.address !== undefined || binding.observed_user !== undefined) {
-      fail("bindings_invalid");
-    }
+    validateSingleBinding(binding, ids, addresses, roleCounts);
   }
   for (const role of [...USER_ROLES, ...ROLE_TAG.keys()]) if (roleCounts.get(role) !== 1) fail("bindings_invalid");
   const server = manifest.bindings.find((binding) => binding.roles.includes("m5-server"))?.stable_id;
@@ -131,28 +148,36 @@ async function apiJson(endpoint, code) {
   }
 }
 
+function managedTagsOf(device) {
+  const tags = Array.isArray(device?.tags) ? device.tags : [];
+  return sortedUnique(tags.filter((tag) => MANAGED_TAGS.has(tag)));
+}
+
+function matchesExpectedTags(device, expectedTags) {
+  const actualManaged = managedTagsOf(device);
+  return Boolean(actualManaged) && canonical(actualManaged) === canonical([...expectedTags].sort());
+}
+
+function userBindingMatches(binding, device, devices) {
+  if (!Array.isArray(device.tags) || device.tags.length !== 0) return false;
+  if (String(device.user ?? "") !== binding.observed_user) return false;
+  if (!Array.isArray(device.addresses) || !device.addresses.includes(binding.address)) return false;
+  const addressOwners = devices.filter((candidate) => Array.isArray(candidate?.addresses) && candidate.addresses.includes(binding.address));
+  return addressOwners.length === 1 && String(addressOwners[0]?.id ?? "") === binding.stable_id;
+}
+
 function bindingsMatch(manifest, devices) {
   const byId = new Map(devices.map((device) => [String(device?.id ?? ""), device]));
   const expectedById = new Map(manifest.bindings.map((binding) => [binding.stable_id, binding]));
   for (const binding of manifest.bindings) {
     const device = byId.get(binding.stable_id);
-    if (!device) return false;
-    const actualManaged = sortedUnique((Array.isArray(device.tags) ? device.tags : []).filter((tag) => MANAGED_TAGS.has(tag)));
-    if (!actualManaged || canonical(actualManaged) !== canonical([...binding.managed_tags].sort())) return false;
-    if (binding.identity_kind === "user") {
-      if (!Array.isArray(device.tags) || device.tags.length !== 0) return false;
-      if (String(device.user ?? "") !== binding.observed_user) return false;
-      if (!Array.isArray(device.addresses) || !device.addresses.includes(binding.address)) return false;
-      const addressOwners = devices.filter((candidate) => Array.isArray(candidate?.addresses) && candidate.addresses.includes(binding.address));
-      if (addressOwners.length !== 1 || String(addressOwners[0]?.id ?? "") !== binding.stable_id) return false;
-    }
+    if (!device || !matchesExpectedTags(device, binding.managed_tags)) return false;
+    if (binding.identity_kind === "user" && !userBindingMatches(binding, device, devices)) return false;
   }
   for (const device of devices) {
     const id = String(device?.id ?? "");
-    const actualManaged = sortedUnique((Array.isArray(device?.tags) ? device.tags : []).filter((tag) => MANAGED_TAGS.has(tag)));
-    if (!actualManaged) return false;
     const expected = expectedById.get(id)?.managed_tags ?? [];
-    if (canonical(actualManaged) !== canonical([...expected].sort())) return false;
+    if (!matchesExpectedTags(device, expected)) return false;
   }
   return true;
 }
