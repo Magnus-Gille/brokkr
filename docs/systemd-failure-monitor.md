@@ -23,8 +23,12 @@ Two paths use one durable state directory:
 The common state file is
 `${BROKKR_STATE_DIR:-~/.local/state/brokkr}/systemd-failures/failed-units`.
 It means an OnFailure handler followed by a sweep produces one alert, not two.
-Each newly failed unit gets an authenticated Heimdall `systemd-failures` panel
-update and a best-effort operator notification through `scripts/lib/notify.sh`.
+Each newly failed unit gets an authenticated per-host Heimdall
+`systemd-failures-<node>` panel update (`Systemd Unit Failures (<node>)`, where
+`<node>` defaults to the sanitized lowercase short hostname and can be overridden
+with `BROKKR_SYSTEMD_FAILURES_NODE`, max 40 chars) and a best-effort operator
+notification through `scripts/lib/notify.sh`. Scoping the panel per host prevents
+a healthy host from overwriting another host's active failure on `/services`.
 When a unit leaves failed state, the monitor sends one recovery and updates the
 same panel. The panel is refreshed on every sweep; notification delivery is
 deduplicated. A failed Heimdall push leaves the previous state in place, so the
@@ -211,8 +215,10 @@ systemctl start brokkr-systemd-failure-sweep.service
 journalctl -u brokkr-systemd-failure-sweep.service -n 30 --no-pager
 ```
 
-The run should create or refresh the `systemd-failures` Heimdall panel. A safe
-production drill uses a disposable system service that exits non-zero, confirms
+The run should create or refresh the host's `systemd-failures-<node>` Heimdall
+panel (any legacy un-scoped `systemd-failures` panel is no longer refreshed
+after upgrading). A safe production drill uses a disposable system service that
+exits non-zero, confirms
 one fail notification/panel state, repairs it, then confirms exactly one
 recovery. Do not fail a production backup or maintenance unit to test this.
 
