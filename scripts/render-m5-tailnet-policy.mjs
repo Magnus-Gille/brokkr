@@ -63,6 +63,41 @@ function sortedUnique(values) {
   return new Set(sorted).size === sorted.length ? sorted : null;
 }
 
+function validBindingRoles(binding, roleCounts) {
+  const roles = sortedUnique(binding.roles);
+  const managedTags = sortedUnique(binding.managed_tags);
+  if (!roles || !managedTags) return null;
+  for (const role of roles) {
+    if (!USER_ROLE_HOST.has(role) && !ROLE_TAG.has(role)) return null;
+    roleCounts.set(role, (roleCounts.get(role) ?? 0) + 1);
+  }
+  const expectedTags = roles.filter((role) => ROLE_TAG.has(role)).map((role) => ROLE_TAG.get(role)).sort();
+  if (JSON.stringify(managedTags) !== JSON.stringify(expectedTags)) return null;
+  return { roles, managedTags };
+}
+
+function validUserBinding(binding, roles, managedTags, addresses) {
+  if (binding.identity_kind !== "user" || roles.length !== 1 || managedTags.length !== 0) return false;
+  if (typeof binding.observed_user !== "string" || !binding.observed_user) return false;
+  if (typeof binding.address !== "string" || net.isIP(binding.address) === 0 || addresses.has(binding.address)) return false;
+  addresses.add(binding.address);
+  return true;
+}
+
+function validBindingIdentity(binding, roles, managedTags, addresses) {
+  const userRoles = roles.filter((role) => USER_ROLE_HOST.has(role));
+  if (userRoles.length > 0) return validUserBinding(binding, roles, managedTags, addresses);
+  return binding.identity_kind === "tagged" && binding.address === undefined && binding.observed_user === undefined;
+}
+
+function validSingleBinding(binding, ids, addresses, roleCounts) {
+  if (!binding || typeof binding.stable_id !== "string" || !binding.stable_id || ids.has(binding.stable_id)) return null;
+  ids.add(binding.stable_id);
+  const parsed = validBindingRoles(binding, roleCounts);
+  if (!parsed || !validBindingIdentity(binding, parsed.roles, parsed.managedTags, addresses)) return null;
+  return parsed.roles;
+}
+
 function validBindings(manifest) {
   if (manifest?.schema_version !== "v1" || !Array.isArray(manifest.bindings)) return false;
   const ids = new Set();
@@ -71,26 +106,8 @@ function validBindings(manifest) {
   let serverId = null;
   let inferenceId = null;
   for (const binding of manifest.bindings) {
-    if (!binding || typeof binding.stable_id !== "string" || !binding.stable_id || ids.has(binding.stable_id)) return false;
-    ids.add(binding.stable_id);
-    const roles = sortedUnique(binding.roles);
-    const managedTags = sortedUnique(binding.managed_tags);
-    if (!roles || !managedTags) return false;
-    for (const role of roles) {
-      if (!USER_ROLE_HOST.has(role) && !ROLE_TAG.has(role)) return false;
-      roleCounts.set(role, (roleCounts.get(role) ?? 0) + 1);
-    }
-    const expectedTags = roles.filter((role) => ROLE_TAG.has(role)).map((role) => ROLE_TAG.get(role)).sort();
-    if (JSON.stringify(managedTags) !== JSON.stringify(expectedTags)) return false;
-    const userRoles = roles.filter((role) => USER_ROLE_HOST.has(role));
-    if (userRoles.length > 0) {
-      if (binding.identity_kind !== "user" || roles.length !== 1 || managedTags.length !== 0) return false;
-      if (typeof binding.observed_user !== "string" || !binding.observed_user) return false;
-      if (typeof binding.address !== "string" || net.isIP(binding.address) === 0 || addresses.has(binding.address)) return false;
-      addresses.add(binding.address);
-    } else if (binding.identity_kind !== "tagged" || binding.address !== undefined || binding.observed_user !== undefined) {
-      return false;
-    }
+    const roles = validSingleBinding(binding, ids, addresses, roleCounts);
+    if (!roles) return false;
     if (roles.includes("m5-server")) serverId = binding.stable_id;
     if (roles.includes("m5-inference")) inferenceId = binding.stable_id;
   }

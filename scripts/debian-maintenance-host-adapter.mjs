@@ -45,43 +45,56 @@ function readInputs(attempt) {
     registration: readFixedJson(path.join(STATE_ROOT, "registrations"), attempt),
   };
 }
-function cli() {
-  const [flag, action, attemptFlag, attempt] = process.argv.slice(2);
+function parseCliArgs(argv) {
+  const [flag, action, attemptFlag, attempt] = argv;
   if (flag !== "--action" || !["apply", "recover"].includes(action) ||
       attemptFlag !== "--attempt" || !ID.test(attempt) ||
-      process.argv.length !== 6) fail("host_cli_arguments_invalid");
-  if (process.getuid() !== 0) fail("host_root_required");
-  protectedDirectory(STATE_ROOT);
+      argv.length !== 4) fail("host_cli_arguments_invalid");
+  return { action, attempt };
+}
+function ensureFenceDirectory() {
   const fenceDirectory = path.join(STATE_ROOT, "fences");
   if (!fs.existsSync(fenceDirectory)) {
     fs.mkdirSync(fenceDirectory, { recursive: true, mode: 0o700 });
   }
   protectedDirectory(fenceDirectory);
-  const lockFile = path.join(fenceDirectory, `${attempt}.effect-lock`);
+  return fenceDirectory;
+}
+function ensureEffectLockFile(lockFile) {
+  const lockFd = fs.openSync(
+    lockFile,
+    fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    const lockStat = fs.fstatSync(lockFd);
+    if (!lockStat.isFile() || lockStat.uid !== 0 ||
+        (lockStat.mode & 0o077) !== 0) fail("host_effect_lock_unverified");
+  } finally {
+    fs.closeSync(lockFd);
+  }
+}
+function runUnderEffectLock(lockFile, action, attempt) {
+  ensureEffectLockFile(lockFile);
+  const child = spawnSync("/usr/bin/flock", [
+    "--nonblock", "--no-fork", lockFile,
+    process.execPath, fileURLToPath(import.meta.url),
+    "--action", action, "--attempt", attempt,
+  ], {
+    encoding: "utf8",
+    env: { ...process.env, BROKKR_EFFECT_LOCKED: "1" },
+  });
+  process.stdout.write(child.stdout ?? "");
+  process.stderr.write(child.stderr ?? "");
+  process.exitCode = child.status ?? 1;
+}
+function cli() {
+  const { action, attempt } = parseCliArgs(process.argv.slice(2));
+  if (process.getuid() !== 0) fail("host_root_required");
+  protectedDirectory(STATE_ROOT);
+  const lockFile = path.join(ensureFenceDirectory(), `${attempt}.effect-lock`);
   if (process.env.BROKKR_EFFECT_LOCKED !== "1") {
-    const lockFd = fs.openSync(
-      lockFile,
-      fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW,
-      0o600,
-    );
-    try {
-      const lockStat = fs.fstatSync(lockFd);
-      if (!lockStat.isFile() || lockStat.uid !== 0 ||
-          (lockStat.mode & 0o077) !== 0) fail("host_effect_lock_unverified");
-    } finally {
-      fs.closeSync(lockFd);
-    }
-    const child = spawnSync("/usr/bin/flock", [
-      "--nonblock", "--no-fork", lockFile,
-      process.execPath, fileURLToPath(import.meta.url),
-      "--action", action, "--attempt", attempt,
-    ], {
-      encoding: "utf8",
-      env: { ...process.env, BROKKR_EFFECT_LOCKED: "1" },
-    });
-    process.stdout.write(child.stdout ?? "");
-    process.stderr.write(child.stderr ?? "");
-    process.exitCode = child.status ?? 1;
+    runUnderEffectLock(lockFile, action, attempt);
     return;
   }
   const { request, registration } = readInputs(attempt);

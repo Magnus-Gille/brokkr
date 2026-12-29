@@ -106,18 +106,14 @@ function readProtectedConfig() {
   return config;
 }
 
-function validateConfig(config) {
-  const revision = process.env.BROKKR_ADAPTER_REVISION;
-  const digest = process.env.BROKKR_ADAPTER_DIGEST;
-  if (!REVISION.test(revision ?? "") || !DIGEST.test(digest ?? "")) {
-    fail("adapter_binding_missing");
-  }
+function validateConfigEnvelope(config, revision, digest) {
   const common = [
     "kind", "schema_version", "enabled", "adapter_revision",
     "adapter_digest",
   ];
-  if (!exact(config, config?.enabled === true ?
-    [...common, "endpoint", "bearer_token"] : common) ||
+  const expectedKeys = config?.enabled === true ?
+    [...common, "endpoint", "bearer_token"] : common;
+  if (!exact(config, expectedKeys) ||
       config.kind !== "brokkr-maintenance-result-delivery-config" ||
       config.schema_version !== "v1" ||
       typeof config.enabled !== "boolean" ||
@@ -125,16 +121,12 @@ function validateConfig(config) {
       config.adapter_digest !== digest) {
     fail("config_invalid");
   }
-  if (!config.enabled) return { enabled: false };
+}
 
-  if (typeof config.endpoint !== "string" ||
-      typeof config.bearer_token !== "string" ||
-      !TOKEN.test(config.bearer_token)) {
-    fail("config_invalid");
-  }
+function validateEndpoint(rawEndpoint) {
   let endpoint;
   try {
-    endpoint = new URL(config.endpoint);
+    endpoint = new URL(rawEndpoint);
   } catch {
     fail("config_invalid");
   }
@@ -142,9 +134,26 @@ function validateConfig(config) {
       endpoint.username !== "" || endpoint.password !== "" ||
       endpoint.pathname !== ENDPOINT_PATH ||
       endpoint.search !== "" || endpoint.hash !== "" ||
-      endpoint.href !== config.endpoint) {
+      endpoint.href !== rawEndpoint) {
     fail("endpoint_invalid");
   }
+}
+
+function validateConfig(config) {
+  const revision = process.env.BROKKR_ADAPTER_REVISION;
+  const digest = process.env.BROKKR_ADAPTER_DIGEST;
+  if (!REVISION.test(revision ?? "") || !DIGEST.test(digest ?? "")) {
+    fail("adapter_binding_missing");
+  }
+  validateConfigEnvelope(config, revision, digest);
+  if (!config.enabled) return { enabled: false };
+
+  if (typeof config.endpoint !== "string" ||
+      typeof config.bearer_token !== "string" ||
+      !TOKEN.test(config.bearer_token)) {
+    fail("config_invalid");
+  }
+  validateEndpoint(config.endpoint);
   return {
     enabled: true,
     endpoint: config.endpoint,

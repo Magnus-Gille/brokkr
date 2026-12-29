@@ -53,14 +53,24 @@ function releaseLock(file, token) { try { if (readJson(file, {}).token === token
 function isHeld(holdFile, policy) { const external = readJson(holdFile, { active: false }); return policy.state.enabled !== true || policy.state.hold.active === true || external.active === true; }
 function mutateState(stateDir, mutate) { const lock = path.join(stateDir, "state.lock"); const owner = { token: crypto.randomUUID() }; if (!acquireLock(lock, owner)) return null; try { const stateFile = path.join(stateDir, "state.json"); const state = readState(stateFile); const result = mutate(state); atomicWrite(stateFile, state); return result; } finally { releaseLock(lock, owner.token); } }
 
+function inspectionReason({ clock, holdFile, policy, node, occurrenceId, retryAt, nowMs, status }) {
+  if (clock !== "synchronized") return "clock_uncertain";
+  if (isHeld(holdFile, policy)) return "held";
+  if (node.status === "in_flight") return "in_flight_requires_operator_recovery";
+  if (node.completed_occurrence === occurrenceId) return "already_completed_occurrence";
+  if (node.retry_exhausted_occurrence === occurrenceId) return "retry_exhausted";
+  if (retryAt && nowMs < retryAt) return "retry_backoff";
+  if (status.eligible) return "eligible";
+  return status.reason;
+}
+
 export function inspectController({ policy, nodeId, stateDir, now = iso(Date.now()), clock = "synchronized" }) {
   assertNodeId(nodeId); assertPolicy(policy); const nowMs = parseUtc(now, "now"); const state = readState(path.join(stateDir, "state.json")); const node = state.nodes[nodeId] ?? { attempts: 0, consecutive_failures: 0, status: "idle", first_deferred_at: null, missed_occurrences: 0 };
   const status = windowStatus(policy, nowMs); const retryAt = node.next_eligible_at ? Date.parse(node.next_eligible_at) : null;
   const deferralMs = node.first_deferred_at ? Math.max(0, nowMs - parseUtc(node.first_deferred_at, "first_deferred_at")) : 0;
   const temporal = decisionEffect(policy, { missedOccurrences: node.missed_occurrences ?? 0, deferralElapsedMs: deferralMs });
-  let reason = status.reason;
   const occurrenceId = status.occurrence?.start ?? null;
-  if (clock !== "synchronized") reason = "clock_uncertain"; else if (isHeld(path.join(stateDir, "hold.json"), policy)) reason = "held"; else if (node.status === "in_flight") reason = "in_flight_requires_operator_recovery"; else if (node.completed_occurrence === occurrenceId) reason = "already_completed_occurrence"; else if (node.retry_exhausted_occurrence === occurrenceId) reason = "retry_exhausted"; else if (retryAt && nowMs < retryAt) reason = "retry_backoff"; else if (status.eligible) reason = "eligible";
+  const reason = inspectionReason({ clock, holdFile: path.join(stateDir, "hold.json"), policy, node, occurrenceId, retryAt, nowMs, status });
   return { kind: "brokkr-maintenance-controller-inspection", schema_version: "v1", node_id: nodeId, policy_id: policy.policy_id, policy_digest: policyDigest(policy), at: now, clock, timezone: policy.timezone, window: status, temporal: { missed_occurrences: node.missed_occurrences ?? 0, deferral_elapsed_ms: deferralMs, effect: temporal.effect, overdue: temporal.reason === "overdue_after_missed_windows" || temporal.reason === "maximum_deferral_reached" }, state: node, eligible: reason === "eligible" && temporal.effect !== "held" && temporal.effect !== "escalate_operator_gate", reason, digest: sha256({ policy: policyDigest(policy), nodeId, now, reason, node }) };
 }
 // State is made in_flight before the executor. A crash retains it and a restart
