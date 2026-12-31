@@ -264,18 +264,36 @@ compose_snapshot() {
 import json
 import sys
 
+# Severity attribution. This panel renders on Brokkr's own Heimdall card, so a
+# failed unit that belongs to another component (an application, a one-off
+# transient job) is a fleet *warning* here, not a Brokkr outage: the owning
+# component is the one that is down. Only Brokkr's own units -- its platform
+# jobs and its alert-path reporters -- make the panel fail. Every failed unit
+# is still listed by name, and operator notifications are unchanged.
+def owned_by_brokkr(unit):
+    return unit.startswith("brokkr-")
+
 units = [line.strip() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 checks = (
-    [{"name": f"systemd:{unit}", "status": "fail", "detail": "systemd reports this service as failed"}
+    [{"name": f"systemd:{unit}",
+      "status": "fail" if owned_by_brokkr(unit) else "warn",
+      "detail": ("systemd reports this Brokkr service as failed" if owned_by_brokkr(unit)
+                 else "systemd reports this service as failed (owned by another component)")}
      for unit in units]
     if units else
     [{"name": "systemd-failed-units", "status": "pass", "detail": "no failed system services"}]
 )
+if any(check["status"] == "fail" for check in checks):
+    status = "fail"
+elif any(check["status"] == "warn" for check in checks):
+    status = "warn"
+else:
+    status = "pass"
 snapshot = {
     "name": "brokkr",
     "namespace": "grimnir",
     "kind": "platform",
-    "status": "fail" if units else "pass",
+    "status": status,
     "checks": checks,
 }
 with open(sys.argv[2], "w", encoding="utf-8") as fh:

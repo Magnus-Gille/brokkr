@@ -180,7 +180,7 @@ printf 'alpha.service\n' >"$FAILED_UNITS"
 run --sweep
 check "stale lock path from a crashed predecessor does not suppress reporting" '[[ "$RC" -eq 0 && "$OUT" == *"new failure: alpha.service"* ]]'
 check "initial failure writes durable dedup state" 'grep -qx "alpha.service" "$TMP/state/systemd-failures/failed-units"'
-check "failure panel is pushed through Heimdall with per-host panel key and failing state" 'python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"].startswith("systemd-failures-") and len(d["body"]["panel"]) > len("systemd-failures-") and d["body"]["label"].startswith("Systemd Unit Failures (") and d["body"]["state"] == "fail" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
+check "failure panel is pushed through Heimdall with per-host panel key and a warning for a foreign unit" 'python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["panel"].startswith("systemd-failures-") and len(d["body"]["panel"]) > len("systemd-failures-") and d["body"]["label"].startswith("Systemd Unit Failures (") and d["body"]["state"] == "warn" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
 check "failure panel keeps its delivery stamp separate from hardware health" '[[ -s "$TMP/state/systemd-failures-last-push-success" && ! -e "$TMP/state/last-push-success" ]]'
 check "new failure sends one operator notification" '[[ "$(wc -l < "$CALLS" | tr -d " ")" -eq 1 ]]'
 
@@ -200,13 +200,31 @@ check "successful retry reports the previously undelivered unit" '[[ "$RC" -eq 0
 check "successful retry publishes the new state atomically" 'grep -qx "alpha.service" "$TMP/state/systemd-failures/failed-units" && grep -qx "beta.service" "$TMP/state/systemd-failures/failed-units"'
 check "successful retry sends beta's exact operator notification" 'grep -Fq "Brokkr systemd failure on" "$CALLS" && grep -Fq "beta.service" "$CALLS"'
 
+# Severity attribution: a failed unit owned by another component is a fleet
+# warning on Brokkr's panel, not a Brokkr outage. Only Brokkr's own units (its
+# platform jobs and alert-path reporters) make the panel fail.
+panel_state() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["body"]["state"])' "$REQUEST"; }
+snapshot_check_status() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([c["status"] for c in d["checks"] if c["name"] == "systemd:" + sys.argv[2]][0])' "$TMP/state/systemd-failures/systemd-failures.json" "$1"; }
+run --sweep
+check "foreign-only failures publish warn, not fail" '[[ "$RC" -eq 0 && "$(panel_state)" == "warn" ]]'
+check "foreign failed unit is a warn check" '[[ "$(snapshot_check_status alpha.service)" == "warn" ]]'
+check "foreign failed unit is still named in the panel message" 'python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert "alpha.service" in d["body"]["message"] and "beta.service" in d["body"]["message"]'\'' "$REQUEST"'
+printf 'alpha.service\nbeta.service\nbrokkr-maintenance-os.service\n' >"$FAILED_UNITS"
+run --sweep
+check "a failed Brokkr-owned unit makes the panel fail" '[[ "$RC" -eq 0 && "$(panel_state)" == "fail" ]]'
+check "Brokkr-owned failed unit is a fail check" '[[ "$(snapshot_check_status brokkr-maintenance-os.service)" == "fail" ]]'
+check "foreign unit stays warn beside a Brokkr failure" '[[ "$(snapshot_check_status beta.service)" == "warn" ]]'
+check "a Brokkr-owned failure still notifies the operator" 'grep -Fq "brokkr-maintenance-os.service" "$CALLS"'
+# shellcheck disable=SC2034 # consumed by a check through eval.
+CALLS_BEFORE_CLEAR="$(wc -l < "$CALLS" | tr -d " ")"
+
 : >"$FAILED_UNITS"
 export MOCK_UNIT_STATE=inactive
 run --sweep
 check "clearing every failed unit emits recoveries" '[[ "$RC" -eq 0 && "$OUT" == *"recovered: alpha.service"* && "$OUT" == *"recovered: beta.service"* ]]'
 check "recovery clears durable failed-unit state" '[[ ! -s "$TMP/state/systemd-failures/failed-units" ]]'
 check "recovery updates Heimdall to pass" 'python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["state"] == "pass"'\'' "$REQUEST"'
-check "recovery sends one notification per recovered unit" '[[ "$(wc -l < "$CALLS" | tr -d " ")" -eq 4 ]]'
+check "recovery sends one notification per recovered unit" '[[ "$(wc -l < "$CALLS" | tr -d " ")" -eq $((CALLS_BEFORE_CLEAR + 3)) ]]'
 
 # The immediate OnFailure path must reconcile the explicitly reported unit even
 # when a concurrent list-units snapshot omits it. A positive failed-state
@@ -281,7 +299,7 @@ export MOCK_UNIT_STATE=inactive MOCK_REPORTER_STATE=failed MOCK_RESET_RC=0
 export MOCK_PRODUCER_REFAIL_ON_REPORTER="$REPORTER_BETA" MOCK_PRODUCER_REFAIL_PRODUCER=alpha.service
 run --sweep
 check "final aggregate snapshot catches a late refailure" '[[ "$RC" -eq 0 && "$OUT" == *"reconciled fresh aggregate"* ]]'
-check "late aggregate producer refailure publishes no false clean panel" '[[ "$(grep -cFx delivery "$ORDER_LOG")" -eq 2 ]] && grep -Fqx "alpha.service" "$FAILED_UNITS" && grep -Fqx "alpha.service" "$TMP/state/systemd-failures/failed-units" && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["state"] == "fail" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
+check "late aggregate producer refailure publishes no false clean panel" '[[ "$(grep -cFx delivery "$ORDER_LOG")" -eq 2 ]] && grep -Fqx "alpha.service" "$FAILED_UNITS" && grep -Fqx "alpha.service" "$TMP/state/systemd-failures/failed-units" && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["state"] == "warn" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
 unset MOCK_PRODUCER_REFAIL_ON_REPORTER MOCK_PRODUCER_REFAIL_PRODUCER
 rm -f "$TMP/state/systemd-failures/reset-reporters"
 
@@ -294,7 +312,7 @@ printf 'alpha.service\n%s\n' "$REPORTER_BETA" >"$FAILED_UNITS"
 export MOCK_UNIT_STATE=inactive MOCK_REPORTER_STATE=failed MOCK_RESET_RC=0 MOCK_OMIT_FROM_FINAL_LIST=alpha.service
 run --sweep
 check "aggregate omission preserves a directly verified failed producer" '[[ "$RC" -eq 0 && "$OUT" == *"reconciled fresh aggregate"* ]] && grep -Fqx "alpha.service" "$TMP/state/systemd-failures/failed-units"'
-check "aggregate omission never publishes a false producer recovery" '[[ "$OUT" != *"recovered: alpha.service"* ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["state"] == "fail" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
+check "aggregate omission never publishes a false producer recovery" '[[ "$OUT" != *"recovered: alpha.service"* ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["state"] == "warn" and "alpha.service" in d["body"]["message"]'\'' "$REQUEST"'
 unset MOCK_OMIT_FROM_FINAL_LIST
 
 # If the converged second delivery fails, keep the reset marker and durable
@@ -340,6 +358,7 @@ check "producer refailure after reporter reset fails closed" '[[ "$RC" -ne 0 && 
 check "post-reset producer failure remains current and durable" 'grep -Fqx "alpha.service" "$FAILED_UNITS" && grep -Fqx "alpha.service" "$TMP/state/systemd-failures/failed-units" && grep -Fqx "$REPORTER" "$TMP/state/systemd-failures/failed-units"'
 check "post-reset producer failure retains pending reset" 'grep -Fqx "$REPORTER" "$TMP/state/systemd-failures/reset-reporters"'
 check "post-reset producer failure never publishes a clean panel" '[[ "$(grep -cFx delivery "$ORDER_LOG")" -eq 1 ]] && python3 -c '\''import json,sys; d=json.load(open(sys.argv[1])); assert d["body"]["state"] == "fail"'\'' "$REQUEST" && grep -Fq "$REPORTER" "$REQUEST"'
+check "a failed alert-path reporter for a foreign producer is a fail check" '[[ "$(snapshot_check_status "$REPORTER")" == "fail" ]]'
 unset MOCK_PRODUCER_REFAIL_AFTER_RESET
 
 # A reporter that fails again after reset is equally ambiguous and must not be
