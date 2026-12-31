@@ -34,6 +34,15 @@ same panel. The panel is refreshed on every sweep; notification delivery is
 deduplicated. A failed Heimdall push leaves the previous state in place, so the
 next run retries rather than claiming the incident was delivered.
 
+Panel severity is attributed by owner, because the panel renders on Brokkr's
+own Heimdall service card. A failed unit whose name starts with `brokkr-` (a
+Brokkr platform job or an alert-path reporter) is a `fail` check and makes the
+panel `fail`. A failed unit owned by another component (an application or a
+one-off transient job) is a `warn` check: it is still listed by name and still
+notified, but it no longer marks Brokkr itself as down. The owning component is
+responsible for its own health signal. Ownership is decided by unit name only,
+so the `brokkr-` prefix is a reserved namespace for units Brokkr installs.
+
 The immediate `--unit` path also reads the named unit's `ActiveState` when a
 concurrent failed-unit listing omits it. A direct `failed` readback keeps that
 unit in durable state; only a stable `active` or `inactive` state permits a
@@ -218,9 +227,10 @@ journalctl -u brokkr-systemd-failure-sweep.service -n 30 --no-pager
 The run should create or refresh the host's `systemd-failures-<node>` Heimdall
 panel (any legacy un-scoped `systemd-failures` panel is no longer refreshed
 after upgrading). A safe production drill uses a disposable system service that
-exits non-zero, confirms
-one fail notification/panel state, repairs it, then confirms exactly one
-recovery. Do not fail a production backup or maintenance unit to test this.
+exits non-zero, confirms one failure notification and the panel state, repairs
+it, then confirms exactly one recovery. Name the drill unit `brokkr-...` to see
+a `fail` panel; any other name is attributed to another component and shows as
+`warn`. Do not fail a production backup or maintenance unit to test this.
 
 To roll back, disable and stop the sweep timer, remove the three monitor unit
 files and any `OnFailure=` lines added to service units, then run
